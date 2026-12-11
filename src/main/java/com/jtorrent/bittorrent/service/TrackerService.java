@@ -4,6 +4,7 @@ import com.jtorrent.bittorrent.BencodeParser;
 import com.jtorrent.bittorrent.model.Peer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -11,15 +12,19 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 
 @Service
 public class TrackerService {
@@ -28,7 +33,8 @@ public class TrackerService {
 
     static final int LISTEN_PORT = 6881;
     static final int NUM_WANT = 50;
-    static final int UDP_TIMEOUT_MS = 5000;
+    static final int DEFAULT_UDP_BASE_TIMEOUT_MS = 3000;
+    static final int DEFAULT_UDP_MAX_RETRIES = 2;
     static final int HTTP_CONNECT_TIMEOUT_MS = 5000;
     static final int HTTP_READ_TIMEOUT_MS = 10000;
 
@@ -38,6 +44,24 @@ public class TrackerService {
     private static final int ACTION_ERROR = 3;
 
     private final Random random = new SecureRandom();
+    /** Stable per-session 32-bit key (BEP-0015 / HTTP &key=) so trackers identify us across IP changes. */
+    private final int sessionKey = random.nextInt();
+    private final int udpBaseTimeoutMs;
+    private final int udpMaxRetries;
+
+    @Autowired
+    public TrackerService() {
+        this(DEFAULT_UDP_BASE_TIMEOUT_MS, DEFAULT_UDP_MAX_RETRIES);
+    }
+
+    TrackerService(int udpBaseTimeoutMs, int udpMaxRetries) {
+        this.udpBaseTimeoutMs = udpBaseTimeoutMs;
+        this.udpMaxRetries = udpMaxRetries;
+    }
+
+    int getSessionKey() {
+        return sessionKey;
+    }
 
     /**
      * Announces to each tracker in order until one responds.
@@ -82,8 +106,8 @@ public class TrackerService {
         };
     }
 
-    private Map<String, Object> getPeersUDP(String announceUrl, byte[] infoHash, String peerId,
-                                            long downloaded, long left, String event) throws Exception {
+    Map<String, Object> getPeersUDP(String announceUrl, byte[] infoHash, String peerId,
+                                    long downloaded, long left, String event) throws Exception {
         URI uri = new URI(announceUrl);
         String host = uri.getHost();
         if (host == null || uri.getPort() == -1) {
@@ -92,25 +116,20 @@ public class TrackerService {
         int port = uri.getPort();
 
         try (DatagramSocket socket = new DatagramSocket()) {
-            socket.setSoTimeout(UDP_TIMEOUT_MS);
             InetAddress address = InetAddress.getByName(host);
 
-            // --- CONNECT ---
+            // --- CONNECT (with exponential backoff retransmission) ---
             int connectTransactionId = random.nextInt();
             ByteBuffer connectReq = ByteBuffer.allocate(16);
             connectReq.putLong(UDP_PROTOCOL_ID);
             connectReq.putInt(ACTION_CONNECT);
             connectReq.putInt(connectTransactionId);
-            socket.send(new DatagramPacket(connectReq.array(), 16, address, port));
 
-            byte[] connectResBuf = new byte[2048];
-            DatagramPacket connectResPacket = new DatagramPacket(connectResBuf, connectResBuf.length);
-            socket.receive(connectResPacket);
-            ByteBuffer connectRes = checkUdpResponse(connectResBuf, connectResPacket.getLength(),
+            ByteBuffer connectRes = sendAndReceiveUdp(socket, address, port, connectReq.array(),
                     ACTION_CONNECT, connectTransactionId, 16);
             long connectionId = connectRes.getLong();
 
-            // --- ANNOUNCE ---
+            // --- ANNOUNCE (with exponential backoff retransmission) ---
             int announceTransactionId = random.nextInt();
             ByteBuffer announceReq = ByteBuffer.allocate(98);
             announceReq.putLong(connectionId);
@@ -123,15 +142,11 @@ public class TrackerService {
             announceReq.putLong(0);                 // uploaded
             announceReq.putInt(eventCode(event));
             announceReq.putInt(0);                  // IP address (default)
-            announceReq.putInt(random.nextInt());   // key
+            announceReq.putInt(sessionKey);         // stable session key
             announceReq.putInt(NUM_WANT);
             announceReq.putShort((short) LISTEN_PORT);
-            socket.send(new DatagramPacket(announceReq.array(), 98, address, port));
 
-            byte[] announceResBuf = new byte[65507];
-            DatagramPacket announceResPacket = new DatagramPacket(announceResBuf, announceResBuf.length);
-            socket.receive(announceResPacket);
-            ByteBuffer announceRes = checkUdpResponse(announceResBuf, announceResPacket.getLength(),
+            ByteBuffer announceRes = sendAndReceiveUdp(socket, address, port, announceReq.array(),
                     ACTION_ANNOUNCE, announceTransactionId, 20);
 
             int interval = announceRes.getInt();
@@ -146,6 +161,34 @@ public class TrackerService {
             responseMap.put("peers", peersBytes);
             return responseMap;
         }
+    }
+
+    /**
+     * Sends a UDP tracker packet and waits for the matching reply, retrying on timeout with
+     * BEP-0015 exponential backoff ({@code udpBaseTimeoutMs * 2^attempt}).
+     */
+    ByteBuffer sendAndReceiveUdp(DatagramSocket socket, InetAddress address, int port,
+                                 byte[] request, int expectedAction, int transactionId,
+                                 int minLength) throws IOException {
+        SocketTimeoutException lastTimeout = null;
+        byte[] resBuf = new byte[65507];
+
+        for (int attempt = 0; attempt <= udpMaxRetries; attempt++) {
+            int timeoutMs = udpBaseTimeoutMs * (1 << attempt);
+            socket.setSoTimeout(timeoutMs);
+            socket.send(new DatagramPacket(request, request.length, address, port));
+
+            DatagramPacket resPacket = new DatagramPacket(resBuf, resBuf.length);
+            try {
+                socket.receive(resPacket);
+                return checkUdpResponse(resBuf, resPacket.getLength(), expectedAction, transactionId, minLength);
+            } catch (SocketTimeoutException e) {
+                lastTimeout = e;
+                log.debug("UDP tracker {}:{} timed out after {} ms (attempt {}/{})",
+                        address.getHostAddress(), port, timeoutMs, attempt + 1, udpMaxRetries + 1);
+            }
+        }
+        throw lastTimeout != null ? lastTimeout : new SocketTimeoutException("UDP tracker timed out");
     }
 
     /**
@@ -178,6 +221,11 @@ public class TrackerService {
 
     static String buildAnnounceUrl(String announceUrl, byte[] infoHash, String peerId,
                                    long downloaded, long left, String event) {
+        return buildAnnounceUrl(announceUrl, infoHash, peerId, downloaded, left, event, null);
+    }
+
+    static String buildAnnounceUrl(String announceUrl, byte[] infoHash, String peerId,
+                                   long downloaded, long left, String event, Integer key) {
         StringBuilder url = new StringBuilder(announceUrl);
         url.append(announceUrl.contains("?") ? '&' : '?')
                 .append("info_hash=").append(percentEncode(infoHash))
@@ -188,6 +236,9 @@ public class TrackerService {
                 .append("&left=").append(left)
                 .append("&compact=1")
                 .append("&numwant=").append(NUM_WANT);
+        if (key != null) {
+            url.append("&key=").append(String.format("%08X", key));
+        }
         if (event != null && !event.isEmpty()) {
             url.append("&event=").append(event);
         }
@@ -211,7 +262,7 @@ public class TrackerService {
     @SuppressWarnings("unchecked")
     private Map<String, Object> getPeersHTTP(String announceUrl, byte[] infoHash, String peerId,
                                              long downloaded, long left, String event) throws Exception {
-        String url = buildAnnounceUrl(announceUrl, infoHash, peerId, downloaded, left, event);
+        String url = buildAnnounceUrl(announceUrl, infoHash, peerId, downloaded, left, event, sessionKey);
         HttpURLConnection connection = (HttpURLConnection) URI.create(url).toURL().openConnection();
         connection.setRequestMethod("GET");
         connection.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
@@ -233,8 +284,20 @@ public class TrackerService {
         }
     }
 
+    /** Extracts both IPv4 ("peers") and IPv6 ("peers6", BEP-0007) peers from a tracker response. */
+    public List<Peer> extractPeers(Map<String, Object> response) {
+        Set<Peer> combined = new LinkedHashSet<>();
+        if (response.containsKey("peers")) {
+            combined.addAll(parseCompactPeers(response.get("peers")));
+        }
+        if (response.containsKey("peers6")) {
+            combined.addAll(parseCompactPeers6(response.get("peers6")));
+        }
+        return new ArrayList<>(combined);
+    }
+
     /**
-     * Parses either the compact (BEP-0023, 6 bytes per peer) or the dictionary form of the peer list.
+     * Parses either the compact IPv4 (BEP-0023, 6 bytes per peer) or dictionary form of the peer list.
      */
     @SuppressWarnings("unchecked")
     public List<Peer> parseCompactPeers(Object peersBlob) {
@@ -267,6 +330,31 @@ public class TrackerService {
             int port = ((peers[i + 4] & 0xFF) << 8) | (peers[i + 5] & 0xFF);
             if (port != 0) {
                 peerList.add(new Peer(ip, port));
+            }
+        }
+        return peerList;
+    }
+
+    /**
+     * Parses compact IPv6 peers (BEP-0007): 18 bytes per peer (16-byte IPv6 address + 2-byte big-endian port).
+     */
+    public List<Peer> parseCompactPeers6(Object peers6Blob) {
+        List<Peer> peerList = new ArrayList<>();
+        if (peers6Blob == null) return peerList;
+
+        byte[] peers = peers6Blob instanceof String s
+                ? s.getBytes(StandardCharsets.ISO_8859_1)
+                : (byte[]) peers6Blob;
+
+        for (int i = 0; i <= peers.length - 18; i += 18) {
+            int port = ((peers[i + 16] & 0xFF) << 8) | (peers[i + 17] & 0xFF);
+            if (port == 0) continue;
+            try {
+                byte[] addrBytes = Arrays.copyOfRange(peers, i, i + 16);
+                String ip = InetAddress.getByAddress(addrBytes).getHostAddress();
+                peerList.add(new Peer(ip, port));
+            } catch (IOException ignored) {
+                // 16-byte array length is fixed, so getByAddress cannot fail
             }
         }
         return peerList;

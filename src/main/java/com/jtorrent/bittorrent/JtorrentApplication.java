@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @SpringBootApplication
 public class JtorrentApplication implements CommandLineRunner {
@@ -140,6 +141,25 @@ public class JtorrentApplication implements CommandLineRunner {
         long lastTrackerQuery = System.currentTimeMillis();
         long lastProgressLog = 0;
 
+        // Notify tracker with 'stopped' if the JVM terminates mid-download (e.g. Ctrl+C).
+        AtomicBoolean finished = new AtomicBoolean(false);
+        Thread shutdownHook = new Thread(() -> {
+            if (!finished.get()) {
+                long done = torrentManager.getCompletedBytes();
+                try {
+                    trackerService.getPeers(trackers, infoHash, myPeerId, done, totalLength - done, "stopped");
+                    log.info("Sent 'stopped' event to tracker.");
+                } catch (Exception e) {
+                    log.debug("Failed to send 'stopped' event on shutdown: {}", e.getMessage());
+                }
+                try {
+                    fileManager.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }, "jtorrent-shutdown");
+        Runtime.getRuntime().addShutdownHook(shutdownHook);
+
         // Java 21 virtual threads handle blocking peer socket I/O with minimal memory overhead;
         // MAX_ACTIVE_PEERS bounds the number of simultaneous TCP connections.
         ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
@@ -199,6 +219,13 @@ public class JtorrentApplication implements CommandLineRunner {
             fileManager.close();
         }
 
+        finished.set(true);
+        try {
+            Runtime.getRuntime().removeShutdownHook(shutdownHook);
+        } catch (IllegalStateException ignored) {
+            // Shutdown already in progress
+        }
+
         log.info("Download complete: {}", fileName);
 
         try {
@@ -229,11 +256,9 @@ public class JtorrentApplication implements CommandLineRunner {
         return new ArrayList<>(trackers);
     }
 
-    /** Adds any peers from a tracker response and returns the (capped) re-announce interval. */
+    /** Adds any IPv4/IPv6 peers from a tracker response and returns the (capped) re-announce interval. */
     private long mergeTrackerResponse(Map<String, Object> response, Set<Peer> knownPeers, long currentInterval) {
-        if (response.containsKey("peers")) {
-            knownPeers.addAll(trackerService.parseCompactPeers(response.get("peers")));
-        }
+        knownPeers.addAll(trackerService.extractPeers(response));
         if (response.get("interval") instanceof Number interval && interval.longValue() > 0) {
             return Math.min(interval.longValue() * 1000, MAX_TRACKER_INTERVAL_MS);
         }
