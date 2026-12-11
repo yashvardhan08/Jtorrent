@@ -31,3 +31,12 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### Downloads & Local Scratch ###
+*.torrent
+downloads/
+Tears of Steel/
+BLOG.md
+resume.tex
+yash_career_plan.md
+
