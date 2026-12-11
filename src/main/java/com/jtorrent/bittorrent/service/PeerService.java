@@ -2,222 +2,271 @@ package com.jtorrent.bittorrent.service;
 
 import com.jtorrent.bittorrent.model.Peer;
 import org.springframework.stereotype.Service;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Arrays;
 
 @Service
 public class PeerService {
 
+    static final int BLOCK_SIZE = 16384;
+    static final int WINDOW_SIZE = 5;
+    static final int CONNECT_TIMEOUT_MS = 5000;
+    static final int READ_TIMEOUT_MS = 5000;
+    /** Upper bound for any non-bitfield message; generous enough for extension messages. */
+    static final int MAX_MESSAGE_LENGTH = 1 << 17;
+
+    private static final byte[] PROTOCOL = "BitTorrent protocol".getBytes(StandardCharsets.ISO_8859_1);
+
+    static final byte CHOKE = 0;
+    static final byte UNCHOKE = 1;
+    static final byte INTERESTED = 2;
+    static final byte HAVE = 4;
+    static final byte BITFIELD = 5;
+    static final byte REQUEST = 6;
+    static final byte PIECE = 7;
+
+    /** A single length-prefixed peer wire message. {@code id == -1} means keep-alive. */
+    record Message(byte id, byte[] payload) {
+        static final Message KEEP_ALIVE = new Message((byte) -1, new byte[0]);
+    }
+
+    /** Thrown when the peer violates the wire protocol; the connection must be dropped. */
+    static class ProtocolException extends IOException {
+        ProtocolException(String message) {
+            super(message);
+        }
+    }
+
+    /** Mutable per-connection state. */
+    static final class PeerState {
+        final byte[] bitfield;
+        boolean choked = true;
+        boolean receivedPieceInfo = false;
+
+        PeerState(int totalPieces) {
+            this.bitfield = new byte[(totalPieces + 7) / 8];
+        }
+    }
+
     public void connectToPeer(Peer peer, byte[] infoHash, String peerId, TorrentManager manager) throws Exception {
         System.out.println("Attempting handshake with: " + peer);
 
-        try (Socket socket = new Socket(peer.ip(), peer.port())) {
-            socket.setSoTimeout(5000); // Timeout for slow peers
-            DataOutputStream out = new DataOutputStream(socket.getOutputStream());
-            DataInputStream in = new DataInputStream(socket.getInputStream());
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(peer.ip(), peer.port()), CONNECT_TIMEOUT_MS);
+            socket.setSoTimeout(READ_TIMEOUT_MS);
+            DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+            DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
 
-            // --- BUILD HANDSHAKE ---
-            ByteBuffer buffer = ByteBuffer.allocate(68);
-            buffer.put((byte) 19);                          // pstrlen
-            buffer.put("BitTorrent protocol".getBytes());   // pstr
-            buffer.put(new byte[8]);                        // reserved
-            buffer.put(infoHash);                           // 20-byte info hash
-            buffer.put(peerId.getBytes());                  // 20-byte peer ID
-
-            out.write(buffer.array());
-            out.flush();
-
-            // --- READ HANDSHAKE RESPONSE ---
-            byte[] response = new byte[68];
-            in.readFully(response);
+            performHandshake(in, out, infoHash, peerId);
             System.out.println("Handshake successful with peer: " + peer);
 
             // --- SEND INTERESTED ---
-            out.writeInt(1);  // message length
-            out.writeByte(2); // Interested message ID
+            out.writeInt(1);
+            out.writeByte(INTERESTED);
             out.flush();
-            System.out.println("Sent: Interested");
+
+            PeerState state = new PeerState(manager.getTotalPieces());
+            int maxLength = Math.max(MAX_MESSAGE_LENGTH, state.bitfield.length + 1);
 
             // --- WAIT FOR UNCHOKE AND PIECE INFO ---
-            byte[] peerBitfield = new byte[(manager.getTotalPieces() + 7) / 8];
-            boolean unchoked = false;
-            boolean receivedAnyPieceInfo = false;
-
-            while (!unchoked || !receivedAnyPieceInfo) {
-                int length = in.readInt();
-                if (length == 0) continue; // Keep-alive
-
-                byte id = in.readByte();
-                if (id == 5) { // BITFIELD
-                    in.readFully(peerBitfield);
-                    manager.registerPeerBitfield(peerBitfield);
-                    receivedAnyPieceInfo = true;
-                    System.out.println("Received BITFIELD from peer.");
-                } else if (id == 4) { // HAVE
-                    int pieceIndex = in.readInt();
-                    int byteIdx = pieceIndex / 8;
-                    int bitIdx = 7 - (pieceIndex % 8);
-                    peerBitfield[byteIdx] |= (1 << bitIdx);
-                    manager.registerSinglePiece(pieceIndex);
-                    receivedAnyPieceInfo = true;
-                    System.out.println("Received HAVE for piece " + pieceIndex);
-                } else if (id == 1) { // UNCHOKE
-                    unchoked = true;
-                    System.out.println("Peer " + peer.ip() + " has UNCHOKED us.");
-                } else {
-                    in.skipBytes(length - 1); // skip other messages
-                }
+            while (state.choked || !state.receivedPieceInfo) {
+                handleControlMessage(readMessage(in, maxLength), state, manager);
             }
-
             System.out.println("Ready to start downloading from peer: " + peer);
 
             // --- DOWNLOAD LOOP ---
             while (true) {
-                int targetPieceIndex = manager.getOptimalPieceToDownload(peerBitfield);
+                if (state.choked) {
+                    System.out.println("Peer " + peer.ip() + " choked us. Closing connection.");
+                    return;
+                }
+
+                int targetPieceIndex = manager.getOptimalPieceToDownload(state.bitfield);
                 if (targetPieceIndex == -1) {
-                    System.out.println("Waiting for more piece announcements from " + peer.ip() + "...");
-                    boolean gotNewInfo = waitForPieceInfo(in, peerBitfield, manager, peer);
-                    if (!gotNewInfo) {
-                        System.out.println("No more useful pieces from " + peer.ip() + ". Closing connection.");
-                        break;
-                    }
+                    if (manager.isComplete()) return;
+                    // Block until the peer tells us something new (HAVE/BITFIELD/CHOKE).
+                    // A read timeout surfaces as an IOException and closes the connection.
+                    handleControlMessage(readMessage(in, maxLength), state, manager);
                     continue;
                 }
 
-                System.out.println("Starting download of piece #" + targetPieceIndex);
                 try {
-                    downloadPiece(targetPieceIndex, out, in, manager);
-                } catch (IOException e) {
-                    manager.markPieceFailed(targetPieceIndex);
-                    System.out.println("Connection lost during piece " + targetPieceIndex + ": " + e.getMessage());
-                    break;
+                    byte[] data = downloadPiece(targetPieceIndex, out, in, state, manager, maxLength);
+                    verifyHash(targetPieceIndex, data, manager);
+                    manager.writePiece(targetPieceIndex, data);
+                    manager.markPieceComplete(targetPieceIndex);
                 } catch (Exception e) {
+                    // Any failure leaves unknown in-flight blocks on the wire, so we cannot safely
+                    // reuse this stream: release the piece and drop the connection.
                     manager.markPieceFailed(targetPieceIndex);
-                    System.out.println("Piece " + targetPieceIndex + " failed: " + e.getMessage() + ". Trying next piece.");
+                    System.out.println("Piece " + targetPieceIndex + " failed from " + peer + ": " + e.getMessage());
+                    return;
                 }
             }
         }
     }
 
-    private boolean waitForPieceInfo(DataInputStream in, byte[] peerBitfield, TorrentManager manager, Peer peer) throws IOException {
-        while (true) {
-            int length = in.readInt();
-            if (length == 0) continue;
-            byte id = in.readByte();
-            if (id == 5) {
-                in.readFully(peerBitfield);
-                manager.registerPeerBitfield(peerBitfield);
-                System.out.println("Received BITFIELD from peer " + peer.ip());
-                return true;
-            } else if (id == 4) {
-                int pieceIndex = in.readInt();
+    static void performHandshake(DataInputStream in, DataOutputStream out, byte[] infoHash, String peerId) throws IOException {
+        byte[] peerIdBytes = peerId.getBytes(StandardCharsets.ISO_8859_1);
+        if (infoHash.length != 20 || peerIdBytes.length != 20) {
+            throw new IllegalArgumentException("infoHash and peerId must both be 20 bytes");
+        }
+
+        ByteBuffer buffer = ByteBuffer.allocate(68);
+        buffer.put((byte) PROTOCOL.length);
+        buffer.put(PROTOCOL);
+        buffer.put(new byte[8]);     // reserved
+        buffer.put(infoHash);
+        buffer.put(peerIdBytes);
+        out.write(buffer.array());
+        out.flush();
+
+        byte[] response = new byte[68];
+        in.readFully(response);
+        if (response[0] != PROTOCOL.length
+                || !Arrays.equals(response, 1, 20, PROTOCOL, 0, PROTOCOL.length)) {
+            throw new ProtocolException("Peer did not speak the BitTorrent protocol");
+        }
+        if (!Arrays.equals(response, 28, 48, infoHash, 0, 20)) {
+            throw new ProtocolException("Peer handshake info hash mismatch");
+        }
+    }
+
+    /** Reads one complete message, enforcing a sane length so a peer cannot desync or exhaust memory. */
+    static Message readMessage(DataInputStream in, int maxLength) throws IOException {
+        int length = in.readInt();
+        if (length == 0) return Message.KEEP_ALIVE;
+        if (length < 0 || length > maxLength) {
+            throw new ProtocolException("Invalid message length: " + length);
+        }
+        byte id = in.readByte();
+        byte[] payload = new byte[length - 1];
+        in.readFully(payload);
+        return new Message(id, payload);
+    }
+
+    /** Handles state messages (CHOKE/UNCHOKE/HAVE/BITFIELD); everything else is ignored. */
+    static void handleControlMessage(Message msg, PeerState state, TorrentManager manager) throws ProtocolException {
+        switch (msg.id()) {
+            case CHOKE -> state.choked = true;
+            case UNCHOKE -> state.choked = false;
+            case HAVE -> {
+                if (msg.payload().length != 4) throw new ProtocolException("Malformed HAVE");
+                int pieceIndex = ByteBuffer.wrap(msg.payload()).getInt();
+                if (pieceIndex < 0 || pieceIndex >= manager.getTotalPieces()) {
+                    throw new ProtocolException("HAVE index out of range: " + pieceIndex);
+                }
                 int byteIdx = pieceIndex / 8;
-                int bitIdx = 7 - (pieceIndex % 8);
-                peerBitfield[byteIdx] |= (1 << bitIdx);
-                manager.registerSinglePiece(pieceIndex);
-                System.out.println("Received HAVE for piece " + pieceIndex + " from " + peer.ip());
-                return true;
-            } else if (id == 0) {
-                System.out.println("Peer " + peer.ip() + " choked us. No useful pieces from this peer.");
-                return false;
-            } else {
-                in.skipBytes(length - 1);
+                int mask = 1 << (7 - (pieceIndex % 8));
+                if ((state.bitfield[byteIdx] & mask) == 0) {
+                    state.bitfield[byteIdx] |= (byte) mask;
+                    manager.registerSinglePiece(pieceIndex);
+                }
+                state.receivedPieceInfo = true;
             }
+            case BITFIELD -> {
+                if (msg.payload().length != state.bitfield.length) {
+                    throw new ProtocolException("BITFIELD length " + msg.payload().length
+                            + " != expected " + state.bitfield.length);
+                }
+                System.arraycopy(msg.payload(), 0, state.bitfield, 0, state.bitfield.length);
+                manager.registerPeerBitfield(state.bitfield);
+                state.receivedPieceInfo = true;
+            }
+            default -> { /* keep-alive, interested, request, cancel, extensions: ignored */ }
         }
     }
 
-    private void downloadPiece(int index, DataOutputStream out, DataInputStream in, TorrentManager manager) throws Exception {
+    static byte[] downloadPiece(int index, DataOutputStream out, DataInputStream in, PeerState state,
+                                TorrentManager manager, int maxLength) throws IOException {
         int pieceSize = manager.getPieceSize(index);
-        int blockSize = 16384;
         byte[] pieceData = new byte[pieceSize];
-        int totalBlocks = (pieceSize + blockSize - 1) / blockSize;
+        int totalBlocks = (pieceSize + BLOCK_SIZE - 1) / BLOCK_SIZE;
         boolean[] blockReceived = new boolean[totalBlocks];
-        int uniqueBlocks = 0;
+        int receivedBlocks = 0;
         int nextBlockToRequest = 0;
-        int WINDOW_SIZE = 5;
 
-        System.out.println("Starting download of Piece #" + index + " (" + pieceSize + " bytes, " + totalBlocks + " blocks, window=" + WINDOW_SIZE + ")");
+        System.out.println("Starting download of Piece #" + index + " (" + pieceSize + " bytes, "
+                + totalBlocks + " blocks, window=" + WINDOW_SIZE + ")");
 
-        // Send initial window of requests
-        while (nextBlockToRequest < totalBlocks && (nextBlockToRequest - uniqueBlocks) < WINDOW_SIZE) {
-            int begin = nextBlockToRequest * blockSize;
-            int toRequest = Math.min(blockSize, pieceSize - begin);
-            out.writeInt(13);
-            out.writeByte(6);
-            out.writeInt(index);
-            out.writeInt(begin);
-            out.writeInt(toRequest);
-            out.flush();
-            nextBlockToRequest++;
-        }
+        while (receivedBlocks < totalBlocks) {
+            // Keep the request window full, then flush once for the whole batch.
+            boolean sent = false;
+            while (nextBlockToRequest < totalBlocks && (nextBlockToRequest - receivedBlocks) < WINDOW_SIZE) {
+                int begin = nextBlockToRequest * BLOCK_SIZE;
+                out.writeInt(13);
+                out.writeByte(REQUEST);
+                out.writeInt(index);
+                out.writeInt(begin);
+                out.writeInt(Math.min(BLOCK_SIZE, pieceSize - begin));
+                nextBlockToRequest++;
+                sent = true;
+            }
+            if (sent) out.flush();
 
-        while (uniqueBlocks < totalBlocks) {
-            int msgLen = in.readInt();
-            if (msgLen == 0) continue;
+            Message msg = readMessage(in, maxLength);
+            if (msg.id() != PIECE) {
+                handleControlMessage(msg, state, manager);
+                if (state.choked) throw new IOException("Peer choked us during piece download");
+                continue;
+            }
 
-            byte msgId = in.readByte();
+            byte[] payload = msg.payload();
+            if (payload.length < 8) throw new ProtocolException("Malformed PIECE message");
+            ByteBuffer header = ByteBuffer.wrap(payload, 0, 8);
+            int pieceIndex = header.getInt();
+            int begin = header.getInt();
+            int blockLength = payload.length - 8;
 
-            if (msgId == 7) {
-                in.readInt(); // index (discard)
-                int begin = in.readInt();
-                byte[] block = new byte[msgLen - 9];
-                in.readFully(block);
-                if(begin % blockSize != 0 || begin < 0 || (begin + block.length) > pieceData.length){
-                    throw new RuntimeException("Peer sent invalid block: begin=" + begin + ", block.length=" + block.length);
-                }
-                System.arraycopy(block, 0, pieceData, begin, block.length);
-                int blockIdx = begin / blockSize;
-                if (!blockReceived[blockIdx]) {
-                    blockReceived[blockIdx] = true;
-                    uniqueBlocks++;
-                }
+            if (pieceIndex != index) {
+                throw new ProtocolException("Received block for piece " + pieceIndex + " while downloading " + index);
+            }
+            if (begin < 0 || begin % BLOCK_SIZE != 0 || begin >= pieceSize) {
+                throw new ProtocolException("Invalid block offset: " + begin);
+            }
+            int blockIdx = begin / BLOCK_SIZE;
+            int expectedLength = Math.min(BLOCK_SIZE, pieceSize - begin);
+            if (blockIdx >= nextBlockToRequest) {
+                throw new ProtocolException("Received unrequested block at offset " + begin);
+            }
+            if (blockLength != expectedLength) {
+                throw new ProtocolException("Block length " + blockLength + " != expected " + expectedLength);
+            }
 
-                // Send more requests to keep the window full
-                while (nextBlockToRequest < totalBlocks && (nextBlockToRequest - uniqueBlocks) < WINDOW_SIZE) {
-                    int reqBegin = nextBlockToRequest * blockSize;
-                    int toRequest = Math.min(blockSize, pieceSize - reqBegin);
-                    out.writeInt(13);
-                    out.writeByte(6);
-                    out.writeInt(index);
-                    out.writeInt(reqBegin);
-                    out.writeInt(toRequest);
-                    out.flush();
-                    nextBlockToRequest++;
-                }
-            } else if (msgId == 0) {
-                throw new RuntimeException("Peer choked us during piece download");
-            } else if (msgId == 4) {
-                int pieceIndex = in.readInt();
-                manager.registerSinglePiece(pieceIndex);
-            } else {
-                in.skipBytes(msgLen - 1);
+            if (!blockReceived[blockIdx]) {
+                System.arraycopy(payload, 8, pieceData, begin, blockLength);
+                blockReceived[blockIdx] = true;
+                receivedBlocks++;
             }
         }
+        return pieceData;
+    }
 
-        // Verify SHA-1 Hash
+    static void verifyHash(int index, byte[] pieceData, TorrentManager manager) throws Exception {
         byte[] expectedHash = manager.getExpectedHash(index);
-        if (expectedHash != null) {
-            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-1");
-            byte[] actualHash = md.digest(pieceData);
-            if (!java.util.Arrays.equals(actualHash, expectedHash)) {
-                StringBuilder sb = new StringBuilder();
-                sb.append("SHA-1 mismatch for piece ").append(index).append(". ");
-                sb.append("Expected: ");
-                for (byte b : expectedHash) sb.append(String.format("%02x", b));
-                sb.append(", Actual: ");
-                for (byte b : actualHash) sb.append(String.format("%02x", b));
-                throw new RuntimeException(sb.toString());
-            }
+        if (expectedHash == null) {
+            throw new IllegalStateException("Expected piece hash is missing for piece " + index);
         }
-        else {
-            throw new RuntimeException("expected piece hash is null");
+        byte[] actualHash = MessageDigest.getInstance("SHA-1").digest(pieceData);
+        if (!Arrays.equals(actualHash, expectedHash)) {
+            throw new IllegalStateException("SHA-1 mismatch for piece " + index
+                    + ". Expected: " + toHex(expectedHash) + ", Actual: " + toHex(actualHash));
         }
+    }
 
-        // Write piece to disk
-        manager.writePiece(index, pieceData);
-        manager.markPieceComplete(index);
+    private static String toHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) sb.append(String.format("%02x", b));
+        return sb.toString();
     }
 }
