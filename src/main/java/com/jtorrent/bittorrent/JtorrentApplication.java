@@ -88,14 +88,32 @@ public class JtorrentApplication implements CommandLineRunner {
         String fileName = new String((byte[]) info.get("name"), StandardCharsets.UTF_8);
         log.info("File Name: {}", fileName);
 
-        // --- FILE SETUP ---
+        // --- VALIDATE METADATA & FILE SETUP ---
+        if (!(info.get("piece length") instanceof Number pieceLenNum)) {
+            log.error("Invalid torrent: missing numeric 'piece length'");
+            return;
+        }
+        long standardPieceLength = pieceLenNum.longValue();
+        if (standardPieceLength <= 0 || standardPieceLength > Integer.MAX_VALUE) {
+            log.error("Invalid torrent 'piece length': {}", standardPieceLength);
+            return;
+        }
+        if (!(info.get("pieces") instanceof byte[] piecesAllHashes) || piecesAllHashes.length % 20 != 0) {
+            log.error("Invalid torrent: 'pieces' hash blob is missing or not a multiple of 20 bytes");
+            return;
+        }
+
         TorrentFileManager fileManager = new TorrentFileManager();
         fileManager.initializeFiles(info, outputDir);
 
         long totalLength = fileManager.getTotalSize();
-        long standardPieceLength = ((Number) info.get("piece length")).longValue();
-        byte[] piecesAllHashes = (byte[]) info.get("pieces");
         int totalPieces = (int) ((totalLength + standardPieceLength - 1) / standardPieceLength);
+        if (piecesAllHashes.length != totalPieces * 20) {
+            fileManager.close();
+            log.error("Invalid torrent: expected {} piece hashes ({} bytes), got {} bytes",
+                    totalPieces, totalPieces * 20, piecesAllHashes.length);
+            return;
+        }
 
         TorrentManager torrentManager = new TorrentManager(totalPieces, (int) standardPieceLength,
                 totalLength, piecesAllHashes, fileManager);

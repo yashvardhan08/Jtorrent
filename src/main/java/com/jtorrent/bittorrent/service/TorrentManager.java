@@ -4,44 +4,89 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Arrays;
+import java.util.Random;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.LongSupplier;
 
 public class TorrentManager {
 
     private static final Logger log = LoggerFactory.getLogger(TorrentManager.class);
+
+    /** Default maximum time a single peer may hold an in-progress piece before another peer can reclaim it. */
+    public static final long DEFAULT_PIECE_TIMEOUT_MS = 45_000L;
+
+    /** Identifies a specific piece assignment so stale failures do not clobber a newer assignee. */
+    public record PieceClaim(int pieceIndex, long token) {}
 
     private final int totalPieces;
     private final int standardPieceSize;
     private final long totalLength;
     private final byte[] piecesAllHashes;
     private final TorrentFileManager fileManager;
+    private final long pieceTimeoutMs;
+    private final LongSupplier clock;
+    private final Random random;
+
     private final boolean[] completedPieces;
     private final int[] rarityMap;
     private final boolean[] inProgressPieces;
+    private final long[] claimTimestampMs;
+    private final long[] claimTokens;
+    private long nextClaimToken = 1;
     private int completedCount = 0;
     private long completedBytes = 0;
 
-    public TorrentManager(int totalPieces, int standardPieceSize, long totalLength, byte[] piecesAllHashes, TorrentFileManager fileManager) {
+    public TorrentManager(int totalPieces, int standardPieceSize, long totalLength,
+                          byte[] piecesAllHashes, TorrentFileManager fileManager) {
+        this(totalPieces, standardPieceSize, totalLength, piecesAllHashes, fileManager,
+                DEFAULT_PIECE_TIMEOUT_MS, System::currentTimeMillis, null);
+    }
+
+    TorrentManager(int totalPieces, int standardPieceSize, long totalLength,
+                   byte[] piecesAllHashes, TorrentFileManager fileManager,
+                   long pieceTimeoutMs, LongSupplier clock, Random random) {
+        if (totalPieces < 0) {
+            throw new IllegalArgumentException("totalPieces cannot be negative: " + totalPieces);
+        }
+        if (standardPieceSize <= 0) {
+            throw new IllegalArgumentException("standardPieceSize must be positive: " + standardPieceSize);
+        }
+        if (totalLength < 0) {
+            throw new IllegalArgumentException("totalLength cannot be negative: " + totalLength);
+        }
+        if (piecesAllHashes == null || piecesAllHashes.length != totalPieces * 20) {
+            throw new IllegalArgumentException("Expected " + (totalPieces * 20)
+                    + " bytes of SHA-1 piece hashes, got "
+                    + (piecesAllHashes == null ? "null" : piecesAllHashes.length));
+        }
+        if (pieceTimeoutMs <= 0) {
+            throw new IllegalArgumentException("pieceTimeoutMs must be positive: " + pieceTimeoutMs);
+        }
+
         this.totalPieces = totalPieces;
         this.standardPieceSize = standardPieceSize;
         this.totalLength = totalLength;
         this.piecesAllHashes = piecesAllHashes;
         this.fileManager = fileManager;
+        this.pieceTimeoutMs = pieceTimeoutMs;
+        this.clock = clock;
+        this.random = random;
         this.completedPieces = new boolean[totalPieces];
         this.rarityMap = new int[totalPieces];
         this.inProgressPieces = new boolean[totalPieces];
+        this.claimTimestampMs = new long[totalPieces];
+        this.claimTokens = new long[totalPieces];
     }
 
-    // Getter for the PeerService to use
     public int getStandardPieceSize() {
         return this.standardPieceSize;
     }
 
-    // Getter for the PeerService to use
     public int getTotalPieces() {
         return this.totalPieces;
     }
 
-    // Get the exact size of a specific piece (handles final irregular piece)
+    /** Get the exact size of a specific piece (handles final irregular piece). */
     public int getPieceSize(int pieceIndex) {
         if (pieceIndex < 0 || pieceIndex >= totalPieces) {
             return 0;
@@ -52,20 +97,17 @@ public class TorrentManager {
         return standardPieceSize;
     }
 
-    // Get the expected SHA-1 hash for a specific piece index
+    /** Get the expected SHA-1 hash for a specific piece index. */
     public byte[] getExpectedHash(int pieceIndex) {
-        if (pieceIndex < 0 || pieceIndex >= totalPieces || piecesAllHashes == null) {
+        if (pieceIndex < 0 || pieceIndex >= totalPieces) {
             return null;
         }
         int offset = pieceIndex * 20;
-        if (offset + 20 > piecesAllHashes.length) {
-            return null;
-        }
         return Arrays.copyOfRange(piecesAllHashes, offset, offset + 20);
     }
 
     public synchronized int getCompletedPiecesCount() {
-        return completedCount; // O(1)
+        return completedCount;
     }
 
     /** Exact number of verified bytes, accounting for the shorter final piece. */
@@ -78,33 +120,33 @@ public class TorrentManager {
     }
 
     public synchronized boolean isPieceInProgress(int pieceIndex) {
-        return pieceIndex >= 0 && pieceIndex < totalPieces && inProgressPieces[pieceIndex];
+        if (pieceIndex < 0 || pieceIndex >= totalPieces || !inProgressPieces[pieceIndex]) {
+            return false;
+        }
+        return clock.getAsLong() - claimTimestampMs[pieceIndex] <= pieceTimeoutMs;
     }
 
     public synchronized void markPieceInProgress(int pieceIndex) {
         if (pieceIndex >= 0 && pieceIndex < totalPieces) {
             inProgressPieces[pieceIndex] = true;
+            claimTimestampMs[pieceIndex] = clock.getAsLong();
+            claimTokens[pieceIndex] = nextClaimToken++;
         }
     }
 
-    // Add this to update the rarity map when a peer sends a 'HAVE' (ID 4) message
     public synchronized void registerSinglePiece(int pieceIndex) {
         if (pieceIndex >= 0 && pieceIndex < totalPieces) {
             rarityMap[pieceIndex]++;
         }
     }
 
-    /**
-     * Called when a peer sends a Bitfield (Message ID 5)
-     */
+    /** Called when a peer sends a Bitfield (Message ID 5). */
     public synchronized void registerPeerBitfield(byte[] bitfield) {
         for (int i = 0; i < totalPieces; i++) {
             int byteIndex = i / 8;
-            int bitIndex = 7 - (i % 8); // Read from left to right
-
-            // If the peer's bitfield covers this index and the bit is 1
+            int bitIndex = 7 - (i % 8);
             if (byteIndex < bitfield.length && ((bitfield[byteIndex] >> bitIndex) & 1) == 1) {
-                rarityMap[i]++; // Increase the availability count
+                rarityMap[i]++;
             }
         }
         if (totalPieces > 0) {
@@ -131,37 +173,55 @@ public class TorrentManager {
     }
 
     /**
-     * Called when a peer Unchokes us. We find the rarest piece THEY have,
-     * that WE don't have, and that isn't already being downloaded.
+     * Finds the rarest piece {@code peerBitfield} offers that is not completed and does not have
+     * an active (unexpired) lease, breaking ties uniformly at random via reservoir sampling.
      */
-    public synchronized int getOptimalPieceToDownload(byte[] peerBitfield) {
+    public synchronized PieceClaim claimOptimalPiece(byte[] peerBitfield) {
+        long now = clock.getAsLong();
+        Random rng = this.random != null ? this.random : ThreadLocalRandom.current();
+
         int targetPiece = -1;
         int lowestAvailability = Integer.MAX_VALUE;
+        int tieCount = 0;
 
         for (int i = 0; i < totalPieces; i++) {
-            // 1. Do we already have it or are we downloading it? Skip.
-            if (completedPieces[i] || inProgressPieces[i]) continue;
+            if (completedPieces[i]) continue;
 
-            // 2. Does this specific peer have it?
+            if (inProgressPieces[i]) {
+                if (now - claimTimestampMs[i] <= pieceTimeoutMs) continue;
+                inProgressPieces[i] = false;
+                log.debug("Reclaimed expired lease on piece {}", i);
+            }
+
             int byteIndex = i / 8;
             int bitIndex = 7 - (i % 8);
             boolean peerHasPiece = byteIndex < peerBitfield.length && ((peerBitfield[byteIndex] >> bitIndex) & 1) == 1;
+            if (!peerHasPiece) continue;
 
-            if (peerHasPiece) {
-                // 3. Is it the rarest one we've seen so far?
-                if (rarityMap[i] < lowestAvailability) {
-                    lowestAvailability = rarityMap[i];
-                    targetPiece = i;
-                }
+            int availability = rarityMap[i];
+            if (availability < lowestAvailability) {
+                lowestAvailability = availability;
+                targetPiece = i;
+                tieCount = 1;
+            } else if (availability == lowestAvailability && rng.nextInt(++tieCount) == 0) {
+                targetPiece = i;
             }
         }
 
-        // Mark it as in-progress so another thread doesn't grab it
-        if (targetPiece != -1) {
-            inProgressPieces[targetPiece] = true;
+        if (targetPiece == -1) {
+            return null;
         }
 
-        return targetPiece;
+        inProgressPieces[targetPiece] = true;
+        claimTimestampMs[targetPiece] = now;
+        long token = nextClaimToken++;
+        claimTokens[targetPiece] = token;
+        return new PieceClaim(targetPiece, token);
+    }
+
+    public synchronized int getOptimalPieceToDownload(byte[] peerBitfield) {
+        PieceClaim claim = claimOptimalPiece(peerBitfield);
+        return claim == null ? -1 : claim.pieceIndex();
     }
 
     /**
@@ -177,23 +237,30 @@ public class TorrentManager {
     }
 
     /**
-     * Called when a piece is fully downloaded and hash-checked.
+     * Atomically checks whether {@code pieceIndex} is still needed; returns {@code true} only for
+     * the first peer to complete it so duplicate completions (after a lease expiry) do not rewrite disk.
      */
-    public synchronized void markPieceComplete(int pieceIndex) {
-        if (!completedPieces[pieceIndex]) {
-            completedPieces[pieceIndex] = true;
-            completedCount++; // O(1) increment
-            completedBytes += getPieceSize(pieceIndex);
+    public synchronized boolean markPieceComplete(int pieceIndex) {
+        if (pieceIndex < 0 || pieceIndex >= totalPieces || completedPieces[pieceIndex]) {
+            return false;
         }
-
+        completedPieces[pieceIndex] = true;
         inProgressPieces[pieceIndex] = false;
-
+        completedCount++;
+        completedBytes += getPieceSize(pieceIndex);
         log.info("Piece {} completed ({} / {})", pieceIndex, completedCount, totalPieces);
+        return true;
     }
 
-    /**
-     * Called when a piece fails hash check or download fails.
-     */
+    /** Releases a specific lease only if no newer peer has reclaimed the piece since. */
+    public synchronized void markPieceFailed(PieceClaim claim) {
+        int pieceIndex = claim.pieceIndex();
+        if (pieceIndex >= 0 && pieceIndex < totalPieces && claimTokens[pieceIndex] == claim.token()) {
+            inProgressPieces[pieceIndex] = false;
+            log.debug("Piece {} failed verification or transfer and was released", pieceIndex);
+        }
+    }
+
     public synchronized void markPieceFailed(int pieceIndex) {
         if (pieceIndex >= 0 && pieceIndex < totalPieces) {
             inProgressPieces[pieceIndex] = false;

@@ -106,8 +106,8 @@ public class PeerService {
                 return;
             }
 
-            int targetPieceIndex = manager.getOptimalPieceToDownload(state.bitfield);
-            if (targetPieceIndex == -1) {
+            TorrentManager.PieceClaim claim = manager.claimOptimalPiece(state.bitfield);
+            if (claim == null) {
                 if (manager.isComplete()) return;
                 // Block until the peer tells us something new (HAVE/BITFIELD/CHOKE).
                 // A read timeout surfaces as an IOException and closes the connection.
@@ -115,15 +115,18 @@ public class PeerService {
                 continue;
             }
 
+            int targetPieceIndex = claim.pieceIndex();
             try {
                 byte[] data = downloadPiece(targetPieceIndex, out, in, state, manager, maxLength);
                 verifyHash(targetPieceIndex, data, manager);
-                manager.writePiece(targetPieceIndex, data);
-                manager.markPieceComplete(targetPieceIndex);
+                if (!manager.isPieceCompleted(targetPieceIndex)) {
+                    manager.writePiece(targetPieceIndex, data);
+                    manager.markPieceComplete(targetPieceIndex);
+                }
             } catch (Exception e) {
                 // Any failure leaves unknown in-flight blocks on the wire, so we cannot safely
-                // reuse this stream: release the piece and drop the connection.
-                manager.markPieceFailed(targetPieceIndex);
+                // reuse this stream: release our lease and drop the connection.
+                manager.markPieceFailed(claim);
                 log.debug("Piece {} failed from {}: {}", targetPieceIndex, peer, e.getMessage());
                 return;
             }
