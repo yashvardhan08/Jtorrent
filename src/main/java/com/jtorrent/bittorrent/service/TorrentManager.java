@@ -13,6 +13,7 @@ public class TorrentManager {
     private final int[] rarityMap;
     private final boolean[] inProgressPieces;
     private int completedCount = 0;
+    private long completedBytes = 0;
 
     public TorrentManager(int totalPieces, int standardPieceSize, long totalLength, byte[] piecesAllHashes, TorrentFileManager fileManager) {
         this.totalPieces = totalPieces;
@@ -60,6 +61,11 @@ public class TorrentManager {
 
     public synchronized int getCompletedPiecesCount() {
         return completedCount; // O(1)
+    }
+
+    /** Exact number of verified bytes, accounting for the shorter final piece. */
+    public synchronized long getCompletedBytes() {
+        return completedBytes;
     }
 
     public synchronized boolean isPieceCompleted(int pieceIndex) {
@@ -148,6 +154,7 @@ public class TorrentManager {
         if (!completedPieces[pieceIndex]) {
             completedPieces[pieceIndex] = true;
             completedCount++; // O(1) increment
+            completedBytes += getPieceSize(pieceIndex);
         }
 
         inProgressPieces[pieceIndex] = false;

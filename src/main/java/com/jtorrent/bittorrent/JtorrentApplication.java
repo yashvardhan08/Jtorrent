@@ -1,25 +1,39 @@
 package com.jtorrent.bittorrent;
 
 import com.jtorrent.bittorrent.model.Peer;
+import com.jtorrent.bittorrent.service.PeerService;
+import com.jtorrent.bittorrent.service.TorrentFileManager;
 import com.jtorrent.bittorrent.service.TorrentManager;
+import com.jtorrent.bittorrent.service.TrackerService;
+import com.jtorrent.bittorrent.utils.PeerIdGenerator;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
-import com.jtorrent.bittorrent.service.TorrentFileManager;
-import com.jtorrent.bittorrent.service.TrackerService;
-import com.jtorrent.bittorrent.service.PeerService;
-import java.util.concurrent.*;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 @SpringBootApplication
-public class JtorrentApplication implements org.springframework.boot.CommandLineRunner{
+public class JtorrentApplication implements CommandLineRunner {
+
+    static final int MAX_PEER_THREADS = 50;
+    static final long PEER_COOLDOWN_MS = 60_000;
+    static final long DEFAULT_TRACKER_INTERVAL_MS = 60_000;
+    static final long MAX_TRACKER_INTERVAL_MS = 120_000;
+    static final long PROGRESS_LOG_INTERVAL_MS = 30_000;
+    static final long LOOP_SLEEP_MS = 5_000;
 
     @Autowired
     private TrackerService trackerService;
@@ -32,199 +46,140 @@ public class JtorrentApplication implements org.springframework.boot.CommandLine
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public void run(String... args) throws Exception {
-        // 1. Path to your downloaded .torrent file
         if (args.length == 0) {
-            System.out.println("Usage: java -jar jtorrent.jar <path_to_torrent_file>");
+            System.out.println("Usage: java -jar jtorrent.jar <path_to_torrent_file> [output_directory]");
             return;
         }
 
         Path torrentPath = Path.of(args[0]);
+        String outputDir = args.length > 1 ? args[1] : ".";
 
         if (!Files.exists(torrentPath)) {
-            System.out.println("Please place a .torrent file at the path specified!");
+            System.out.println("Torrent file not found: " + torrentPath);
             return;
         }
 
-        // 2. Read raw bytes
-        byte[] torrentBytes = Files.readAllBytes(torrentPath);
-
-        // 2. Parse it
-        BencodeParser parser = new BencodeParser(torrentBytes);
+        // --- PARSE TORRENT ---
+        BencodeParser parser = new BencodeParser(Files.readAllBytes(torrentPath));
         Map<String, Object> torrentData = (Map<String, Object>) parser.parse();
-
-        // 3. Get the captured Info Bytes
         byte[] rawInfoBytes = parser.getInfoBytes();
-
         if (rawInfoBytes == null) {
             System.out.println("Failed to find 'info' dictionary!");
             return;
         }
 
-        // 4. Calculate SHA-1 Hash
-        MessageDigest md = MessageDigest.getInstance("SHA-1");
-        byte[] infoHash = md.digest(rawInfoBytes);
-
-        // 5. Print the hash in Hex format (so we humans can read it)
-        StringBuilder hexString = new StringBuilder();
-        for (byte b : infoHash) {
-            hexString.append(String.format("%02x", b));
-        }
-
-        // Build a resilient list of trackers from announce + announce-list
-        java.util.List<String> trackers = new java.util.ArrayList<>();
-
-        if (torrentData.containsKey("announce")) {
-            byte[] announceBytes = (byte[]) torrentData.get("announce");
-            trackers.add(new String(announceBytes, StandardCharsets.UTF_8));
-        }
-
-        if (torrentData.containsKey("announce-list")) {
-            java.util.List<Object> tiers = (java.util.List<Object>) torrentData.get("announce-list");
-            for (Object tierObj : tiers) {
-                java.util.List<Object> tier = (java.util.List<Object>) tierObj;
-                for (Object trackerObj : tier) {
-                    String trackerUrl;
-                    if (trackerObj instanceof byte[]) {
-                        trackerUrl = new String((byte[]) trackerObj, StandardCharsets.UTF_8);
-                    } else {
-                        trackerUrl = trackerObj.toString();
-                    }
-                    if (!trackers.contains(trackerUrl)) {
-                        trackers.add(trackerUrl);
-                    }
-                }
-            }
+        byte[] infoHash = MessageDigest.getInstance("SHA-1").digest(rawInfoBytes);
+        List<String> trackers = collectTrackers(torrentData);
+        if (trackers.isEmpty()) {
+            System.out.println("Torrent has no trackers (DHT/magnet-only torrents are not supported).");
+            return;
         }
 
         System.out.println("Loaded " + trackers.size() + " trackers from torrent file.");
-        System.out.println("Info Hash (Hex): " + hexString);
+        System.out.println("Info Hash (Hex): " + toHex(infoHash));
 
-        String announceUrl = trackers.get(0);
         Map<String, Object> info = (Map<String, Object>) torrentData.get("info");
-
-        byte[] nameBytes = (byte[]) info.get("name");
-        String fileName = new String(nameBytes, StandardCharsets.UTF_8);
+        String fileName = new String((byte[]) info.get("name"), StandardCharsets.UTF_8);
         System.out.println("File Name: " + fileName);
 
-        // Delegate file initialization to TorrentFileManager (handles single & multi-file)
+        // --- FILE SETUP ---
         TorrentFileManager fileManager = new TorrentFileManager();
-        fileManager.initializeFiles(info, ".");
+        fileManager.initializeFiles(info, outputDir);
 
         long totalLength = fileManager.getTotalSize();
         long standardPieceLength = ((Number) info.get("piece length")).longValue();
         byte[] piecesAllHashes = (byte[]) info.get("pieces");
-        int totalPieces = (int) Math.ceil((double) totalLength / standardPieceLength);
+        int totalPieces = (int) ((totalLength + standardPieceLength - 1) / standardPieceLength);
 
-        TorrentManager torrentManager = new TorrentManager(totalPieces, (int) standardPieceLength, totalLength, piecesAllHashes, fileManager);
+        TorrentManager torrentManager = new TorrentManager(totalPieces, (int) standardPieceLength,
+                totalLength, piecesAllHashes, fileManager);
 
-        // Logic for 'left' parameter: Total - (pieces_completed * piece_size)
-        // Initially, pieces_completed is 0, so left = totalLength
-        long completedBytes = torrentManager.getCompletedPiecesCount() * standardPieceLength;
-        long left = totalLength - completedBytes;
+        System.out.println("Total Length: " + totalLength + " bytes, " + totalPieces + " pieces");
+        System.out.println("Downloading to: " + Path.of(outputDir).toAbsolutePath().normalize());
 
-        System.out.println("Tracker URL: " + announceUrl);
-        System.out.println("Total Length: " + totalLength + " bytes");
-        System.out.println("Remaining (left): " + left + " bytes");
-
-        // NEW: Call the tracker!
         // One peer ID for the whole session: trackers and peers must see the same identity.
-        String myPeerId = com.jtorrent.bittorrent.utils.PeerIdGenerator.generate();
-        Map<String, Object> trackerResponse = null;
-        try {
-            trackerResponse = trackerService.getPeers(trackers, infoHash, myPeerId, completedBytes, left, "started");
-            System.out.println("Tracker Response: " + trackerResponse);
-
-            // If compact=1 was used, "peers" will be a byte array (Binary)
-            if (trackerResponse.get("peers") instanceof String peers) {
-                System.out.println("Found Peers (Binary String)!");
-            }
-        } catch (Exception e) {
-            System.err.println("Tracker failed: " + e.getMessage());
-        }
-
-        java.util.List<Peer> peers = null;
-        if (trackerResponse != null && trackerResponse.containsKey("peers")) {
-            Object peersBlob = trackerResponse.get("peers");
-            if (peersBlob instanceof byte[] b) {
-                System.out.println("Peers blob length: " + b.length + " bytes");
-            } else if (peersBlob instanceof String s) {
-                System.out.println("Peers blob length (String): " + s.length());
-            }
-            peers = trackerService.parseCompactPeers(peersBlob);
-
-            System.out.println("--- Found " + peers.size() + " Peers ---");
-
-            peers.stream().limit(5).forEach(peer -> System.out.println("Discovered: " + peer));
-        } else {
-            System.out.println("Tracker did not return any peers yet. Will retry in the main loop.");
-        }
-
+        String myPeerId = PeerIdGenerator.generate();
+        Set<Peer> knownPeers = new LinkedHashSet<>();
         Set<Peer> connectedPeers = ConcurrentHashMap.newKeySet();
         Map<Peer, Long> peerCooldown = new ConcurrentHashMap<>();
-        ExecutorService executor = Executors.newFixedThreadPool(50);
 
-        long lastTrackerQuery = 0;
-        long trackerInterval = 60_000;
+        // --- INITIAL ANNOUNCE ---
+        long trackerInterval = DEFAULT_TRACKER_INTERVAL_MS;
+        try {
+            Map<String, Object> response = trackerService.getPeers(trackers, infoHash, myPeerId,
+                    0, totalLength, "started");
+            trackerInterval = mergeTrackerResponse(response, knownPeers, trackerInterval);
+            System.out.println("--- Found " + knownPeers.size() + " Peers ---");
+        } catch (Exception e) {
+            System.err.println("Tracker failed: " + e.getMessage() + ". Will retry in the main loop.");
+        }
+        long lastTrackerQuery = System.currentTimeMillis();
         long lastProgressLog = 0;
 
-        while (!torrentManager.isComplete()) {
-            completedBytes = (long) torrentManager.getCompletedPiecesCount() * standardPieceLength;
-            left = totalLength - completedBytes;
-            long now = System.currentTimeMillis();
+        ExecutorService executor = Executors.newFixedThreadPool(MAX_PEER_THREADS, runnable -> {
+            Thread t = new Thread(runnable);
+            t.setDaemon(true); // never keep the JVM alive on a stuck socket
+            return t;
+        });
 
-            if (now - lastProgressLog > 30_000) {
-                lastProgressLog = now;
-                int pct = (int) (completedBytes * 100 / totalLength);
-                System.out.println("--- Progress: " + completedBytes + " / " + totalLength + " bytes (" + pct + "%) ---");
-            }
+        try {
+            // --- MAIN LOOP ---
+            while (!torrentManager.isComplete()) {
+                long completedBytes = torrentManager.getCompletedBytes();
+                long left = totalLength - completedBytes;
+                long now = System.currentTimeMillis();
 
-            if (peers != null) {
-                for (Peer currentPeer : peers) {
+                if (now - lastProgressLog > PROGRESS_LOG_INTERVAL_MS) {
+                    lastProgressLog = now;
+                    int pct = totalLength == 0 ? 100 : (int) (completedBytes * 100 / totalLength);
+                    System.out.println("--- Progress: " + completedBytes + " / " + totalLength
+                            + " bytes (" + pct + "%), " + connectedPeers.size() + " active peers ---");
+                }
+
+                for (Peer currentPeer : knownPeers) {
                     long lastAttempt = peerCooldown.getOrDefault(currentPeer, 0L);
-                    if (now - lastAttempt < 60_000) continue;
+                    if (now - lastAttempt < PEER_COOLDOWN_MS) continue;
+                    if (connectedPeers.size() >= MAX_PEER_THREADS) break;
                     if (connectedPeers.add(currentPeer)) {
                         peerCooldown.put(currentPeer, now);
                         executor.submit(() -> {
                             Thread.currentThread().setName("Peer-" + currentPeer.ip());
                             try {
-                                System.out.println("Connecting to: " + currentPeer);
                                 peerService.connectToPeer(currentPeer, infoHash, myPeerId, torrentManager);
                             } catch (Exception e) {
-                                // Peer failed - thread exits gracefully
+                                System.out.println("Peer " + currentPeer + " disconnected: " + e.getMessage());
                             } finally {
                                 connectedPeers.remove(currentPeer);
                             }
                         });
                     }
                 }
-            }
 
-            if (now - lastTrackerQuery > trackerInterval) {
-                lastTrackerQuery = now;
-                try {
-                    String event = torrentManager.isComplete() ? "completed" : null;
-                    Map<String, Object> freshResponse = trackerService.getPeers(trackers, infoHash, myPeerId, completedBytes, left, event);
-                    if (freshResponse.containsKey("peers")) {
-                        peers = trackerService.parseCompactPeers(freshResponse.get("peers"));
-                        System.out.println("--- Re-queried tracker, found " + peers.size() + " peers ---");
+                if (now - lastTrackerQuery > trackerInterval) {
+                    lastTrackerQuery = now;
+                    try {
+                        Map<String, Object> response = trackerService.getPeers(trackers, infoHash, myPeerId,
+                                completedBytes, left, null);
+                        int before = knownPeers.size();
+                        trackerInterval = mergeTrackerResponse(response, knownPeers, trackerInterval);
+                        System.out.println("--- Re-queried tracker, " + (knownPeers.size() - before)
+                                + " new peers (" + knownPeers.size() + " known) ---");
+                    } catch (Exception e) {
+                        System.err.println("Tracker re-query failed: " + e.getMessage());
                     }
-                    if (freshResponse.containsKey("interval")) {
-                        trackerInterval = Math.min(((Number) freshResponse.get("interval")).longValue() * 1000, 120_000);
-                    }
-                } catch (Exception e) {
-                    System.err.println("Tracker re-query failed: " + e.getMessage());
                 }
-            }
 
-            Thread.sleep(5_000);
+                Thread.sleep(LOOP_SLEEP_MS);
+            }
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
         }
 
-        executor.shutdown();
-        executor.awaitTermination(10, TimeUnit.SECONDS);
         System.out.println("Download complete: " + fileName);
 
-        // Notify tracker of completion
         try {
             trackerService.getPeers(trackers, infoHash, myPeerId, totalLength, 0, "completed");
             System.out.println("Sent 'completed' event to tracker.");
@@ -233,5 +188,40 @@ public class JtorrentApplication implements org.springframework.boot.CommandLine
         }
     }
 
+    /** Builds a de-duplicated tracker list from "announce" and every tier of "announce-list". */
+    @SuppressWarnings("unchecked")
+    static List<String> collectTrackers(Map<String, Object> torrentData) {
+        Set<String> trackers = new LinkedHashSet<>();
+        if (torrentData.get("announce") instanceof byte[] announce) {
+            trackers.add(new String(announce, StandardCharsets.UTF_8));
+        }
+        if (torrentData.get("announce-list") instanceof List<?> tiers) {
+            for (Object tierObj : tiers) {
+                if (!(tierObj instanceof List<?> tier)) continue;
+                for (Object trackerObj : tier) {
+                    trackers.add(trackerObj instanceof byte[] b
+                            ? new String(b, StandardCharsets.UTF_8)
+                            : trackerObj.toString());
+                }
+            }
+        }
+        return new ArrayList<>(trackers);
+    }
 
+    /** Adds any peers from a tracker response and returns the (capped) re-announce interval. */
+    private long mergeTrackerResponse(Map<String, Object> response, Set<Peer> knownPeers, long currentInterval) {
+        if (response.containsKey("peers")) {
+            knownPeers.addAll(trackerService.parseCompactPeers(response.get("peers")));
+        }
+        if (response.get("interval") instanceof Number interval && interval.longValue() > 0) {
+            return Math.min(interval.longValue() * 1000, MAX_TRACKER_INTERVAL_MS);
+        }
+        return currentInterval;
+    }
+
+    private static String toHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
 }
