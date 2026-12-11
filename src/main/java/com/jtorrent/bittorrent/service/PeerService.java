@@ -1,6 +1,8 @@
 package com.jtorrent.bittorrent.service;
 
 import com.jtorrent.bittorrent.model.Peer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.io.BufferedInputStream;
@@ -17,6 +19,8 @@ import java.util.Arrays;
 
 @Service
 public class PeerService {
+
+    private static final Logger log = LoggerFactory.getLogger(PeerService.class);
 
     static final int BLOCK_SIZE = 16384;
     static final int WINDOW_SIZE = 5;
@@ -59,7 +63,7 @@ public class PeerService {
     }
 
     public void connectToPeer(Peer peer, byte[] infoHash, String peerId, TorrentManager manager) throws Exception {
-        System.out.println("Attempting handshake with: " + peer);
+        log.debug("Attempting handshake with {}", peer);
 
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(peer.ip(), peer.port()), CONNECT_TIMEOUT_MS);
@@ -68,7 +72,7 @@ public class PeerService {
             DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
 
             performHandshake(in, out, infoHash, peerId);
-            System.out.println("Handshake successful with peer: " + peer);
+            log.debug("Handshake successful with peer {}", peer);
 
             // --- SEND INTERESTED ---
             out.writeInt(1);
@@ -93,12 +97,12 @@ public class PeerService {
         while (state.choked || !state.receivedPieceInfo) {
             handleControlMessage(readMessage(in, maxLength), state, manager);
         }
-        System.out.println("Ready to start downloading from peer: " + peer);
+        log.debug("Ready to start downloading from peer {}", peer);
 
         // --- DOWNLOAD LOOP ---
         while (true) {
             if (state.choked) {
-                System.out.println("Peer " + peer.ip() + " choked us. Closing connection.");
+                log.debug("Peer {} choked us; closing connection", peer);
                 return;
             }
 
@@ -120,7 +124,7 @@ public class PeerService {
                 // Any failure leaves unknown in-flight blocks on the wire, so we cannot safely
                 // reuse this stream: release the piece and drop the connection.
                 manager.markPieceFailed(targetPieceIndex);
-                System.out.println("Piece " + targetPieceIndex + " failed from " + peer + ": " + e.getMessage());
+                log.debug("Piece {} failed from {}: {}", targetPieceIndex, peer, e.getMessage());
                 return;
             }
         }
@@ -212,8 +216,8 @@ public class PeerService {
         int receivedBlocks = 0;
         int nextBlockToRequest = 0;
 
-        System.out.println("Starting download of Piece #" + index + " (" + pieceSize + " bytes, "
-                + totalBlocks + " blocks, window=" + WINDOW_SIZE + ")");
+        log.debug("Downloading piece #{} ({} bytes, {} blocks, window={})",
+                index, pieceSize, totalBlocks, WINDOW_SIZE);
 
         while (receivedBlocks < totalBlocks) {
             // Keep the request window full, then flush once for the whole batch.

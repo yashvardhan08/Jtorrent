@@ -2,6 +2,8 @@ package com.jtorrent.bittorrent.service;
 
 import com.jtorrent.bittorrent.BencodeParser;
 import com.jtorrent.bittorrent.model.Peer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -21,6 +23,8 @@ import java.util.Random;
 
 @Service
 public class TrackerService {
+
+    private static final Logger log = LoggerFactory.getLogger(TrackerService.class);
 
     static final int LISTEN_PORT = 6881;
     static final int NUM_WANT = 50;
@@ -49,17 +53,17 @@ public class TrackerService {
 
         for (String url : trackers) {
             try {
-                System.out.println("Attempting tracker: " + url);
+                log.debug("Attempting tracker: {}", url);
 
                 if (url.startsWith("udp://")) {
                     return getPeersUDP(url, infoHash, peerId, downloaded, left, event);
                 } else if (url.startsWith("http://") || url.startsWith("https://")) {
                     return getPeersHTTP(url, infoHash, peerId, downloaded, left, event);
                 } else {
-                    System.out.println("Skipping unsupported tracker protocol: " + url);
+                    log.debug("Skipping unsupported tracker protocol: {}", url);
                 }
             } catch (Exception e) {
-                System.err.println("Tracker failed (" + url + "): " + e.getMessage());
+                log.warn("Tracker failed ({}): {}", url, e.getMessage());
                 lastException = e;
             }
         }

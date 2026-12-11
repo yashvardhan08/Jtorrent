@@ -1,8 +1,13 @@
 package com.jtorrent.bittorrent.service;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.util.Arrays;
 
 public class TorrentManager {
+
+    private static final Logger log = LoggerFactory.getLogger(TorrentManager.class);
 
     private final int totalPieces;
     private final int standardPieceSize;
@@ -102,7 +107,9 @@ public class TorrentManager {
                 rarityMap[i]++; // Increase the availability count
             }
         }
-        System.out.println("Updated Rarity Map. Current availability of Piece 0: " + rarityMap[0]);
+        if (totalPieces > 0) {
+            log.debug("Updated rarity map (piece 0 availability: {})", rarityMap[0]);
+        }
     }
 
     /**
@@ -181,8 +188,7 @@ public class TorrentManager {
 
         inProgressPieces[pieceIndex] = false;
 
-        System.out.println("PROGRESS: Piece " + pieceIndex + " completed!");
-        System.out.println("Download Status: " + completedCount + " / " + totalPieces);
+        log.info("Piece {} completed ({} / {})", pieceIndex, completedCount, totalPieces);
     }
 
     /**
@@ -192,6 +198,6 @@ public class TorrentManager {
         if (pieceIndex >= 0 && pieceIndex < totalPieces) {
             inProgressPieces[pieceIndex] = false;
         }
-        System.out.println("PROGRESS: Piece " + pieceIndex + " failed verification and was released.");
+        log.debug("Piece {} failed verification or transfer and was released", pieceIndex);
     }
 }

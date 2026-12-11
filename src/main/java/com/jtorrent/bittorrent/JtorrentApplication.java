@@ -6,6 +6,8 @@ import com.jtorrent.bittorrent.service.TorrentFileManager;
 import com.jtorrent.bittorrent.service.TorrentManager;
 import com.jtorrent.bittorrent.service.TrackerService;
 import com.jtorrent.bittorrent.utils.PeerIdGenerator;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
@@ -28,6 +30,8 @@ import java.util.concurrent.TimeUnit;
 @SpringBootApplication
 public class JtorrentApplication implements CommandLineRunner {
 
+    private static final Logger log = LoggerFactory.getLogger(JtorrentApplication.class);
+
     static final int MAX_PEER_THREADS = 50;
     static final long PEER_COOLDOWN_MS = 60_000;
     static final long DEFAULT_TRACKER_INTERVAL_MS = 60_000;
@@ -49,7 +53,7 @@ public class JtorrentApplication implements CommandLineRunner {
     @SuppressWarnings("unchecked")
     public void run(String... args) throws Exception {
         if (args.length == 0) {
-            System.out.println("Usage: java -jar jtorrent.jar <path_to_torrent_file> [output_directory]");
+            log.info("Usage: java -jar jtorrent.jar <path_to_torrent_file> [output_directory]");
             return;
         }
 
@@ -57,7 +61,7 @@ public class JtorrentApplication implements CommandLineRunner {
         String outputDir = args.length > 1 ? args[1] : ".";
 
         if (!Files.exists(torrentPath)) {
-            System.out.println("Torrent file not found: " + torrentPath);
+            log.error("Torrent file not found: {}", torrentPath);
             return;
         }
 
@@ -66,23 +70,23 @@ public class JtorrentApplication implements CommandLineRunner {
         Map<String, Object> torrentData = (Map<String, Object>) parser.parse();
         byte[] rawInfoBytes = parser.getInfoBytes();
         if (rawInfoBytes == null) {
-            System.out.println("Failed to find 'info' dictionary!");
+            log.error("Failed to find 'info' dictionary in {}", torrentPath);
             return;
         }
 
         byte[] infoHash = MessageDigest.getInstance("SHA-1").digest(rawInfoBytes);
         List<String> trackers = collectTrackers(torrentData);
         if (trackers.isEmpty()) {
-            System.out.println("Torrent has no trackers (DHT/magnet-only torrents are not supported).");
+            log.error("Torrent has no trackers (DHT/magnet-only torrents are not supported).");
             return;
         }
 
-        System.out.println("Loaded " + trackers.size() + " trackers from torrent file.");
-        System.out.println("Info Hash (Hex): " + toHex(infoHash));
+        log.info("Loaded {} trackers from torrent file", trackers.size());
+        log.info("Info Hash (Hex): {}", toHex(infoHash));
 
         Map<String, Object> info = (Map<String, Object>) torrentData.get("info");
         String fileName = new String((byte[]) info.get("name"), StandardCharsets.UTF_8);
-        System.out.println("File Name: " + fileName);
+        log.info("File Name: {}", fileName);
 
         // --- FILE SETUP ---
         TorrentFileManager fileManager = new TorrentFileManager();
@@ -96,8 +100,8 @@ public class JtorrentApplication implements CommandLineRunner {
         TorrentManager torrentManager = new TorrentManager(totalPieces, (int) standardPieceLength,
                 totalLength, piecesAllHashes, fileManager);
 
-        System.out.println("Total Length: " + totalLength + " bytes, " + totalPieces + " pieces");
-        System.out.println("Downloading to: " + Path.of(outputDir).toAbsolutePath().normalize());
+        log.info("Total Length: {} bytes, {} pieces", totalLength, totalPieces);
+        log.info("Downloading to: {}", Path.of(outputDir).toAbsolutePath().normalize());
 
         // One peer ID for the whole session: trackers and peers must see the same identity.
         String myPeerId = PeerIdGenerator.generate();
@@ -111,9 +115,9 @@ public class JtorrentApplication implements CommandLineRunner {
             Map<String, Object> response = trackerService.getPeers(trackers, infoHash, myPeerId,
                     0, totalLength, "started");
             trackerInterval = mergeTrackerResponse(response, knownPeers, trackerInterval);
-            System.out.println("--- Found " + knownPeers.size() + " Peers ---");
+            log.info("Found {} peers from initial tracker announce", knownPeers.size());
         } catch (Exception e) {
-            System.err.println("Tracker failed: " + e.getMessage() + ". Will retry in the main loop.");
+            log.warn("Initial tracker announce failed: {}. Will retry in the main loop.", e.getMessage());
         }
         long lastTrackerQuery = System.currentTimeMillis();
         long lastProgressLog = 0;
@@ -134,8 +138,8 @@ public class JtorrentApplication implements CommandLineRunner {
                 if (now - lastProgressLog > PROGRESS_LOG_INTERVAL_MS) {
                     lastProgressLog = now;
                     int pct = totalLength == 0 ? 100 : (int) (completedBytes * 100 / totalLength);
-                    System.out.println("--- Progress: " + completedBytes + " / " + totalLength
-                            + " bytes (" + pct + "%), " + connectedPeers.size() + " active peers ---");
+                    log.info("Progress: {} / {} bytes ({}%), {} active peers",
+                            completedBytes, totalLength, pct, connectedPeers.size());
                 }
 
                 for (Peer currentPeer : knownPeers) {
@@ -149,7 +153,7 @@ public class JtorrentApplication implements CommandLineRunner {
                             try {
                                 peerService.connectToPeer(currentPeer, infoHash, myPeerId, torrentManager);
                             } catch (Exception e) {
-                                System.out.println("Peer " + currentPeer + " disconnected: " + e.getMessage());
+                                log.debug("Peer {} disconnected: {}", currentPeer, e.getMessage());
                             } finally {
                                 connectedPeers.remove(currentPeer);
                             }
@@ -164,10 +168,10 @@ public class JtorrentApplication implements CommandLineRunner {
                                 completedBytes, left, null);
                         int before = knownPeers.size();
                         trackerInterval = mergeTrackerResponse(response, knownPeers, trackerInterval);
-                        System.out.println("--- Re-queried tracker, " + (knownPeers.size() - before)
-                                + " new peers (" + knownPeers.size() + " known) ---");
+                        log.info("Re-queried tracker: {} new peers ({} known)",
+                                knownPeers.size() - before, knownPeers.size());
                     } catch (Exception e) {
-                        System.err.println("Tracker re-query failed: " + e.getMessage());
+                        log.warn("Tracker re-query failed: {}", e.getMessage());
                     }
                 }
 
@@ -179,13 +183,13 @@ public class JtorrentApplication implements CommandLineRunner {
             fileManager.close();
         }
 
-        System.out.println("Download complete: " + fileName);
+        log.info("Download complete: {}", fileName);
 
         try {
             trackerService.getPeers(trackers, infoHash, myPeerId, totalLength, 0, "completed");
-            System.out.println("Sent 'completed' event to tracker.");
+            log.info("Sent 'completed' event to tracker.");
         } catch (Exception e) {
-            System.err.println("Failed to send completed event: " + e.getMessage());
+            log.warn("Failed to send completed event: {}", e.getMessage());
         }
     }
 

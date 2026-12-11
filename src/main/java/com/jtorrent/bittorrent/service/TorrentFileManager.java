@@ -1,5 +1,8 @@
 package com.jtorrent.bittorrent.service;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -19,6 +22,8 @@ import java.util.Map;
  * the whole download, so concurrent writes of different pieces need no global lock.
  */
 public class TorrentFileManager implements AutoCloseable {
+
+    private static final Logger log = LoggerFactory.getLogger(TorrentFileManager.class);
 
     public static class FileMapping {
         public final File file;
@@ -87,7 +92,7 @@ public class TorrentFileManager implements AutoCloseable {
                 currentOffset += length;
             }
             this.totalSize = currentOffset;
-            System.out.println("Initialized Multi-File Torrent: " + fileMappings.size() + " files, " + totalSize + " bytes total.");
+            log.info("Initialized multi-file torrent: {} files, {} bytes total", fileMappings.size(), totalSize);
         } else {
             long length = (long) infoDict.get("length");
             File singleFile = resolveSafely(downloadDir, downloadDir, List.of(baseName)).toFile();
@@ -97,7 +102,7 @@ public class TorrentFileManager implements AutoCloseable {
             }
             fileMappings.add(new FileMapping(singleFile, 0, length));
             this.totalSize = length;
-            System.out.println("Initialized Single-File Torrent: " + singleFile.getName());
+            log.info("Initialized single-file torrent: {} ({} bytes)", singleFile.getName(), totalSize);
         }
     }
 
