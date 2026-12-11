@@ -6,8 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Structured SLF4J/Logback logging across all services (`INFO` lifecycle/progress, `DEBUG` wire/tracker diagnostics).
+- Token-scoped 45-second piece leases (`TorrentManager.PieceClaim`) so trickle/stalled peers are automatically reclaimed without stale failure races.
+- Uniform reservoir-sampled random tie-breaking in rarest-first piece selection and up-front `.torrent` piece/hash metadata validation.
+- Java 21 virtual-thread peer execution (`Executors.newVirtualThreadPerTaskExecutor()`, bounded at 50 active peers) and deeper 16-block (256 KB) request pipelining.
+- BEP-0015 UDP exponential-backoff retransmission, persistent 32-bit session `key`, IPv6 compact peer parsing (`peers6`, BEP-0007), and a JVM shutdown hook that sends `event=stopped` on `SIGINT`.
 - Optional `[output_directory]` CLI argument on `JtorrentApplication`.
-- Comprehensive JUnit 5 unit test suite (35 tests) covering `BencodeParser`, `TorrentManager`, `TorrentFileManager`, `TrackerService`, and `PeerService`.
+- Comprehensive JUnit 5 unit test suite (40 tests) covering `BencodeParser`, `TorrentManager`, `TorrentFileManager`, `TrackerService`, and `PeerService`.
 
 ### Security
 

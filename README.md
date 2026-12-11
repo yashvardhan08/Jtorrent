@@ -18,7 +18,7 @@ Jtorrent is a **BitTorrent client** written in Java 21, built on Spring Boot 4.0
 │  ┌─────────────────┐  ┌──────────────────┐  ┌────────────────────────────┐  │
 │  │  BencodeParser   │  │  TrackerService   │  │  Main Download Loop       │  │
 │  │                  │  │                  │  │                            │  │
-│  │  .torrent file   │  │  UDP (BEP-0015)  │  │  ThreadPool (50 threads)  │  │
+│  │  .torrent file   │  │  UDP (BEP-0015)  │  │  Virtual Threads (max 50)  │  │
 │  │  → Map<String,   │  │  HTTP(S)         │  │  Peer cooldown (60s)      │  │
 │  │    Object>        │  │  announce-list   │  │  Tracker re-query loop    │  │
 │  │  infoBytes[]      │  │  fallback        │  │  Progress logging (30s)  │  │
@@ -42,7 +42,7 @@ Jtorrent is a **BitTorrent client** written in Java 21, built on Spring Boot 4.0
 │  │  ┌─────────────────────────────────────────────────────────────────┐     │
 │  │  │ downloadPiece(index)                                            │     │
 │  │  │                                                                 │     │
-│  │  │  1. Send initial burst of 5 block requests (msg ID 6, 16KB)    │     │
+│  │  │  1. Send initial burst of 16 block requests (msg ID 6, 16KB)   │     │
 │  │  │  2. Loop: receive piece responses (msg ID 7)                    │     │
 │  │  │  3. On each response: copy block → pieceData[], refill window   │     │
 │  │  │  4. When all blocks received: SHA-1 hash verification           │     │
@@ -112,37 +112,37 @@ Jtorrent is a **BitTorrent client** written in Java 21, built on Spring Boot 4.0
 - **Role:** Orchestrator, entry point
 - Creates `TorrentFileManager`, `TorrentManager`, parses `.torrent` file
 - Runs the main download loop:
-  - Submits peer connections to a **fixed thread pool (50 threads)**
+  - Submits peer connections to **Java 21 virtual threads** (bounded at **50 active peers**)
   - Maintains **peer cooldown** (60s between reconnect attempts to same peer)
   - **Re-queries tracker** periodically (respects tracker's `interval`)
-  - Logs **progress every 30 seconds**
-  - Sends `completed` event to tracker when done
+  - Logs **progress every 30 seconds** via SLF4J
+  - Sends `completed` event to tracker when done (or `stopped` via JVM shutdown hook on `SIGINT`)
 
 ### TrackerService
 - **Role:** Peer discovery
-- Supports **UDP tracker protocol (BEP-0015)** — two-step handshake: connect → announce
-- Supports **HTTP/HTTPS trackers** — standard GET with bencoded response
+- Supports **UDP tracker protocol (BEP-0015)** — two-step handshake (`connect` → `announce`) with exponential-backoff retries and a persistent session `key`
+- Supports **HTTP/HTTPS trackers** — standard GET with timeouts, `&key=`, and bencoded response parsing
+- Supports **IPv4 (`peers`, BEP-0023)**, **IPv6 (`peers6`, BEP-0007)**, and non-compact dictionary peer lists
 - **Fallback loop** — iterates through `announce-list` tiers, skipping unsupported protocols
 - Maps string events (`started`, `completed`, `stopped`) to BEP-0015 integer codes
 
 ### PeerService
 - **Role:** Peer wire protocol, data transfer
-- **Handshake** (68 bytes): sends `pstrlen=19`, `"BitTorrent protocol"`, info hash, peer ID
+- **Handshake** (68 bytes): sends and verifies `pstrlen=19`, `"BitTorrent protocol"`, info hash, peer ID
 - **Interested → Unchoke handshake**: waits for BITFIELD/HAVE and UNCHOKE
-- **Rarest-first download loop**: queries `TorrentManager` for optimal piece, downloads it
-- **Sliding window pipelining** (`WINDOW_SIZE=5`): sends up to 5 concurrent 16KB block requests
+- **Rarest-first download loop**: claims optimal piece lease from `TorrentManager`, downloads it
+- **Sliding window pipelining** (`WINDOW_SIZE=16`, 256 KB in flight): batches concurrent 16KB block requests
 - **SHA-1 verification** on every completed piece before writing to disk
-- **Graceful failure handling**: IOException = connection lost, other = piece failed (released)
+- **Safe failure handling**: releases token-scoped piece lease and drops tainted connection on choke or error
 
 ### TorrentManager
 - **Role:** Decision maker, state tracker
-- Tracks **piece completion** (`completedPieces[]`, `completedCount` O(1))
-- Tracks **in-progress pieces** to avoid duplicate work
-- Tracks **piece rarity** across all connected peers (`rarityMap[]`)
-- **Rarest-first** piece selection algorithm
-- Provides **expected SHA-1 hashes** for verification
-- Delegates disk writes to `TorrentFileManager`
-- All public methods are `synchronized` for thread safety
+- Tracks **piece completion** (`completedPieces[]`, `completedCount`, exact `completedBytes`)
+- Tracks **token-scoped in-progress piece leases** (45s timeout so slow peers cannot stall pieces indefinitely)
+- Tracks **piece rarity** across active peers (`rarityMap[]`, decremented on disconnect)
+- **Rarest-first** piece selection with uniform reservoir-sampled random tie-breaking
+- Validates torrent piece/hash metadata up front and provides **expected SHA-1 hashes**
+- Delegates lock-free positional disk writes to `TorrentFileManager`
 
 ### TorrentFileManager
 - **Role:** Disk I/O
@@ -226,9 +226,10 @@ Jtorrent is a **BitTorrent client** written in Java 21, built on Spring Boot 4.0
 | BEP | Description | Status |
 |-----|-------------|--------|
 | BEP-0003 | BitTorrent Protocol (wire) | ✅ Handshake, Interested, Unchoke, Have, Bitfield, Request, Piece, Choke |
-| BEP-0015 | UDP Tracker Protocol | ✅ Connect + announce, event codes |
+| BEP-0007 | IPv6 Tracker Extension (`peers6`) | ✅ 18-byte compact IPv6 peer parsing |
+| BEP-0015 | UDP Tracker Protocol | ✅ Connect + announce, exponential backoff retries, session key, event/error codes |
 | BEP-0012 | Multi-tracker (announce-list) | ✅ Tiered fallback |
-| BEP-0023 | Compact peer lists | ✅ Tracker uses `compact=1` |
+| BEP-0023 | Compact peer lists | ✅ Tracker uses `compact=1` (with dictionary fallback) |
 
 ### Wire Protocol Message IDs
 
@@ -247,7 +248,7 @@ Jtorrent is a **BitTorrent client** written in Java 21, built on Spring Boot 4.0
 ### Block Pipelining
 
 ```
-WINDOW_SIZE = 5
+WINDOW_SIZE = 16 (256 KB in flight)
 blockSize = 16384 (16 KB)
 
 Timeline:
@@ -277,11 +278,11 @@ PeerService          Peer
 ```
 JtorrentApplication
     │
-    ├── FixedThreadPool(50) ──── PeerService threads
+    ├── VirtualThreads (max 50 active peers) ── PeerService sessions
     │     │                         │
-    │     │  synchronized          │  manager.getOptimalPieceToDownload()
+    │     │  synchronized          │  manager.claimOptimalPiece() (45s lease)
     │     │  (TorrentManager)      │  manager.markPieceComplete()
-    │     │                         │  manager.markPieceFailed()
+    │     │                         │  manager.markPieceFailed(claim)
     │     │                         │
     │     │  lock-free positional  │  fileManager.writePiece()
     │     │  FileChannel writes    │     (outside the TorrentManager lock)
@@ -297,10 +298,11 @@ JtorrentApplication
 
 | Mechanism | Where | Purpose |
 |-----------|-------|---------|
-| `synchronized` methods | `TorrentManager` | Piece state, rarity, completion — all peer threads coordinate here |
+| `synchronized` methods + token leases | `TorrentManager` | Piece state, 45s lease expiry, rarity, completion — prevents slow peers from holding pieces forever |
 | Positional `FileChannel` writes | `TorrentFileManager` | Concurrent writes of different pieces, channels kept open for the download |
+| Virtual threads (`MAX_ACTIVE_PEERS=50`) | `JtorrentApplication` | Lightweight blocking socket I/O with bounded concurrent peer connections |
 | `ConcurrentHashMap.newKeySet()` | `JtorrentApplication` | Peer deduplication — `add()` fails if already connected |
-| Connect + read timeouts | `PeerService` | Stops blocking on dead/stalled peers after 5s; a stalled piece is released |
+| Connect + read timeouts | `PeerService` | Stops blocking on dead peers after 5s |
 | Per-peer `peerCooldown` | `JtorrentApplication` | Prevents reconnect storms to same peer within 60s |
 
 ### Known Gaps
