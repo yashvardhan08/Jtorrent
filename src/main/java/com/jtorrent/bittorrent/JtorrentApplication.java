@@ -32,7 +32,7 @@ public class JtorrentApplication implements CommandLineRunner {
 
     private static final Logger log = LoggerFactory.getLogger(JtorrentApplication.class);
 
-    static final int MAX_PEER_THREADS = 50;
+    static final int MAX_ACTIVE_PEERS = 50;
     static final long PEER_COOLDOWN_MS = 60_000;
     static final long DEFAULT_TRACKER_INTERVAL_MS = 60_000;
     static final long MAX_TRACKER_INTERVAL_MS = 120_000;
@@ -140,11 +140,9 @@ public class JtorrentApplication implements CommandLineRunner {
         long lastTrackerQuery = System.currentTimeMillis();
         long lastProgressLog = 0;
 
-        ExecutorService executor = Executors.newFixedThreadPool(MAX_PEER_THREADS, runnable -> {
-            Thread t = new Thread(runnable);
-            t.setDaemon(true); // never keep the JVM alive on a stuck socket
-            return t;
-        });
+        // Java 21 virtual threads handle blocking peer socket I/O with minimal memory overhead;
+        // MAX_ACTIVE_PEERS bounds the number of simultaneous TCP connections.
+        ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
 
         try {
             // --- MAIN LOOP ---
@@ -163,11 +161,11 @@ public class JtorrentApplication implements CommandLineRunner {
                 for (Peer currentPeer : knownPeers) {
                     long lastAttempt = peerCooldown.getOrDefault(currentPeer, 0L);
                     if (now - lastAttempt < PEER_COOLDOWN_MS) continue;
-                    if (connectedPeers.size() >= MAX_PEER_THREADS) break;
+                    if (connectedPeers.size() >= MAX_ACTIVE_PEERS) break;
                     if (connectedPeers.add(currentPeer)) {
                         peerCooldown.put(currentPeer, now);
                         executor.submit(() -> {
-                            Thread.currentThread().setName("Peer-" + currentPeer.ip());
+                            Thread.currentThread().setName("peer-" + currentPeer);
                             try {
                                 peerService.connectToPeer(currentPeer, infoHash, myPeerId, torrentManager);
                             } catch (Exception e) {

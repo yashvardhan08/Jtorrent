@@ -23,7 +23,8 @@ public class PeerService {
     private static final Logger log = LoggerFactory.getLogger(PeerService.class);
 
     static final int BLOCK_SIZE = 16384;
-    static final int WINDOW_SIZE = 5;
+    /** 16 x 16 KB = 256 KB in flight per peer to keep high-BDP TCP connections saturated. */
+    static final int WINDOW_SIZE = 16;
     static final int CONNECT_TIMEOUT_MS = 5000;
     static final int READ_TIMEOUT_MS = 5000;
     /** Upper bound for any non-bitfield message; generous enough for extension messages. */
