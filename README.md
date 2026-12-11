@@ -4,7 +4,7 @@
 
 Jtorrent is a **BitTorrent client** written in Java 21, built on Spring Boot 4.0. It downloads files from the BitTorrent network using native UDP tracker protocol (BEP-0015), HTTP trackers, and the standard peer wire protocol.
 
-**Stack:** Java 21, Spring Boot 4.0 (DI only — no web layer), Maven, Guava
+**Stack:** Java 21, Spring Boot 4.0 (DI only — no web layer), Maven
 
 ---
 
@@ -283,10 +283,10 @@ JtorrentApplication
     │     │  (TorrentManager)      │  manager.markPieceComplete()
     │     │                         │  manager.markPieceFailed()
     │     │                         │
-    │     │  synchronized          │  fileManager.writePiece()
-    │     │  (TorrentFileManager)  │     (inner lock, redundant)
+    │     │  lock-free positional  │  fileManager.writePiece()
+    │     │  FileChannel writes    │     (outside the TorrentManager lock)
     │     │                         │
-    │     └── Socket timeout: 5s   │  socket.setSoTimeout(5000)
+    │     └── Timeouts: 5s         │  connect + read timeouts
     │
     └── Main thread (periodic)
           │  Thread.sleep(5000)    │  Tracker re-query
@@ -298,15 +298,14 @@ JtorrentApplication
 | Mechanism | Where | Purpose |
 |-----------|-------|---------|
 | `synchronized` methods | `TorrentManager` | Piece state, rarity, completion — all peer threads coordinate here |
-| `synchronized` methods | `TorrentFileManager` | Disk writes — one at a time (fast path, low contention) |
+| Positional `FileChannel` writes | `TorrentFileManager` | Concurrent writes of different pieces, channels kept open for the download |
 | `ConcurrentHashMap.newKeySet()` | `JtorrentApplication` | Peer deduplication — `add()` fails if already connected |
-| `SocketTimeoutException` | `PeerService` | Stops blocking on dead peers after 5s |
+| Connect + read timeouts | `PeerService` | Stops blocking on dead/stalled peers after 5s; a stalled piece is released |
 | Per-peer `peerCooldown` | `JtorrentApplication` | Prevents reconnect storms to same peer within 60s |
 
 ### Known Gaps
 
-- **No piece timeout**: If a peer grabs a piece via `getOptimalPieceToDownload()` then stalls (but doesn't disconnect), that piece stays `inProgress` indefinitely. No timer releases it.
-- **Double synchronization**: `TorrentManager.writePiece()` is `synchronized` and delegates to `TorrentFileManager.writePiece()` which is also `synchronized`. The outer lock is redundant.
+- **No endgame mode**: the last pieces are fetched from one peer each; a slow peer delays completion until its read timeout fires.
 
 ---
 
@@ -316,7 +315,6 @@ JtorrentApplication
 src/main/java/com/jtorrent/bittorrent/
 ├── JtorrentApplication.java     Entry point, orchestrator, main loop
 ├── BencodeParser.java           .torrent file decoder
-├── TorrentMetadata.java         Record for parsed metadata
 ├── model/
 │   └── Peer.java                Record(ip, port)
 ├── service/
@@ -330,7 +328,7 @@ src/main/java/com/jtorrent/bittorrent/
 src/main/resources/
 └── application.properties       Spring app name
 
-pom.xml                          Spring Boot 4.0.5, Java 21, Guava
+pom.xml                          Spring Boot 4.0.5, Java 21
 ```
 
 ---
@@ -338,11 +336,11 @@ pom.xml                          Spring Boot 4.0.5, Java 21, Guava
 ## 8. How to Run
 
 ```bash
-# Build
-./mvnw clean package -DskipTests
+# Build and run tests
+./mvnw clean package
 
-# Run
-java -jar target/bittorrent-0.0.1-SNAPSHOT.jar /path/to/file.torrent
+# Run (output directory is optional, defaults to the current directory)
+java -jar target/bittorrent-0.0.1-SNAPSHOT.jar /path/to/file.torrent [output_directory]
 
 # Or via Maven
 ./mvnw spring-boot:run -Dspring-boot.run.arguments="/path/to/file.torrent"
@@ -350,34 +348,22 @@ java -jar target/bittorrent-0.0.1-SNAPSHOT.jar /path/to/file.torrent
 
 ---
 
-## 9. Known Issues & Future Work
+## 9. Fixed Bugs & Future Work
 
-### Critical (crash or hang)
+### Fixed Issues
 
-| # | Bug | File:Line | Details | Status |
-|---|-----|-----------|---------|--------|
-| 1 | **CHOKE infinite loop** | `PeerService.java:123-128` | `waitForPieceInfo()` loops forever on CHOKE — never returns false, thread hangs | ❌ Open |
-| 2 | **No bounds check on received block** | `PeerService.java:168` | `System.arraycopy` has no validation of `begin` or `block.length`. Malicious peer → `ArrayIndexOutOfBounds` crash |  ✅ Fixed |
-| 3 | **UDP response buffer too small** | `TrackerService.java:106` | Fixed 4096-byte buffer silently truncates tracker responses with ~680+ peers | ✅ Fixed |
-
-### Moderate (incorrect behavior)
-
-| # | Bug | File:Line | Details | Status |
-|---|-----|-----------|---------|--------|
-| 4 | **RandomAccessFile open/close per piece** | `TorrentFileManager.java:88-91` | File opened, seeked, written, closed for every single piece — thousands of syscalls | ❌ Open |
-| 5 | **rarityMap never decrements** | `TorrentManager.java:89-99` | Peer disconnects → its pieces stay counted. Rarity inflates, rarest-first degrades | ❌ Open |
-| 6 | **Integer.parseInt for string length** | `BencodeParser.java:91` | String length parsed as `int` — spec allows strings >2GB, would throw `NumberFormatException` | ❌ Open |
-| 7 | **blockIdx assumes 16KB alignment** | `PeerService.java:169` | `begin / blockSize` assumes `begin` is a multiple of 16384. Malformed response → wrong block slot | ❌ Open |
-| 8 | **No validation of received block size** | `PeerService.java:165` | `msgLen - 9` determines block array size — no check against expected size | ❌ Open |
-| 9 | **completedBytes ignores last piece** | `JtorrentApplication.java:123` | Uses `standardPieceLength` for all pieces — last piece is often smaller. Tracker `left` value slightly wrong | ❌ Open |
-
-### Fixed
-
-| # | Bug | Fix |
-|---|-----|-----|
-| 10 | **Hardcoded torrent path** | Now accepts path as CLI argument (`args[0]`) |
-| 2 | **No bounds check on received block** | Added bounds + alignment validation on `begin` and `block.length` before `arraycopy`; invalid blocks now throw immediately |
-| 3 | **UDP response buffer too small** | Buffer enlarged from 4096 to 65507 bytes (max UDP payload), eliminating truncation |
+| # | Area | Fix |
+|---|------|-----|
+| 1 | **CHOKE infinite loop** | `PeerService` closes or exits cleanly when choked instead of spinning indefinitely |
+| 2 | **Block bounds & alignment validation** | Validates `pieceIndex`, 16 KB offset alignment, request window bounds, and exact expected block length |
+| 3 | **UDP tracker response buffer** | Enlarged from 4096 to 65507 bytes (max UDP payload), preventing peer list truncation |
+| 4 | **Disk I/O syscalls & lock contention** | Persistent `FileChannel`s with concurrent positional writes; `TorrentManager.writePiece()` no longer holds the piece-selection monitor |
+| 5 | **Rarity tracking accuracy** | Decrements availability on peer disconnect (`unregisterPeerBitfield`) and prevents duplicate `HAVE`/`BITFIELD` double counting |
+| 6 | **Bencode parser hardening** | `long` string lengths, strict malformed-input validation, nesting depth limit, and top-level-only `info` hash capture |
+| 7 | **Path traversal protection** | `TorrentFileManager.resolveSafely()` rejects `..`, separators, drive prefixes, and any path escaping the output directory |
+| 8 | **Wire protocol framing** | Validates 68-byte handshake (`pstr` + `infoHash`), message length bounds, `BITFIELD` length, and `HAVE` piece bounds; replaces partial `skipBytes` with full-payload reads |
+| 9 | **Session `peer_id` & tracker client** | Reuses a single session `peer_id` across all tracker announces and peer handshakes; adds HTTP/connect timeouts, `?`/`&` URL handling, UDP error-action (`3`) handling, and dictionary peer list parsing |
+| 10 | **Exact byte progress & CLI** | Tracks exact verified bytes (including shorter final piece), avoids immediate duplicate announce on startup, merges discovered peers, and accepts an optional `[output_directory]` CLI argument |
 
 ### Feature Gaps
 
@@ -385,11 +371,10 @@ java -jar target/bittorrent-0.0.1-SNAPSHOT.jar /path/to/file.torrent
 |------|---------|---------|
 | **DHT** | None | BEP-0005 for trackerless peer discovery |
 | **PEX** | None | BEP-0011 for peer exchange between peers |
-| **Piece timeout** | None — stale pieces block others | Timer that releases pieces after N seconds |
-| **Endgame mode** | None — last few pieces can stall | Request from multiple peers, cancel duplicates |
-| **Tit-for-tat unchoking** | None — other peers may choke us | BEP-0003 choke/unchoke algorithm |
+| **Endgame mode** | None — last few pieces can wait on a slow peer | Request remaining blocks from multiple peers, cancel duplicates |
+| **Tit-for-tat unchoking** | None — download-only client | BEP-0003 choke/unchoke algorithm |
 | **Resume support** | None — restarts from zero | Save/load piece completion bitfield |
-| **Upload** | None — only downloads | Send HAVE messages, unchoke uploaders |
+| **Upload** | None — only downloads | Serve `REQUEST` messages, send `HAVE`, unchoke peers |
 
 ---
 
@@ -414,4 +399,4 @@ This made testing easier (mock the file manager) and prevented a God Object.
 
 ### 3. Synchronization Strategy
 
-All state in `TorrentManager` is `synchronized` because multiple peer threads call it concurrently. The outer lock on `TorrentManager.writePiece()` is redundant since `TorrentFileManager.writePiece()` is also `synchronized` — a minor cleanup for a future PR.
+Piece selection and completion state in `TorrentManager` are `synchronized`, while `TorrentManager.writePiece()` is intentionally lock-free and delegates to `TorrentFileManager`'s positional `FileChannel` writes so disk I/O never stalls other peer threads.
