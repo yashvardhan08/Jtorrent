@@ -128,9 +128,11 @@ public class JtorrentApplication implements org.springframework.boot.CommandLine
         System.out.println("Remaining (left): " + left + " bytes");
 
         // NEW: Call the tracker!
+        // One peer ID for the whole session: trackers and peers must see the same identity.
+        String myPeerId = com.jtorrent.bittorrent.utils.PeerIdGenerator.generate();
         Map<String, Object> trackerResponse = null;
         try {
-            trackerResponse = trackerService.getPeers(trackers, infoHash, left, "started");
+            trackerResponse = trackerService.getPeers(trackers, infoHash, myPeerId, completedBytes, left, "started");
             System.out.println("Tracker Response: " + trackerResponse);
 
             // If compact=1 was used, "peers" will be a byte array (Binary)
@@ -158,7 +160,6 @@ public class JtorrentApplication implements org.springframework.boot.CommandLine
             System.out.println("Tracker did not return any peers yet. Will retry in the main loop.");
         }
 
-        String myPeerId = com.jtorrent.bittorrent.utils.PeerIdGenerator.generate();
         Set<Peer> connectedPeers = ConcurrentHashMap.newKeySet();
         Map<Peer, Long> peerCooldown = new ConcurrentHashMap<>();
         ExecutorService executor = Executors.newFixedThreadPool(50);
@@ -203,7 +204,7 @@ public class JtorrentApplication implements org.springframework.boot.CommandLine
                 lastTrackerQuery = now;
                 try {
                     String event = torrentManager.isComplete() ? "completed" : null;
-                    Map<String, Object> freshResponse = trackerService.getPeers(trackers, infoHash, left, event);
+                    Map<String, Object> freshResponse = trackerService.getPeers(trackers, infoHash, myPeerId, completedBytes, left, event);
                     if (freshResponse.containsKey("peers")) {
                         peers = trackerService.parseCompactPeers(freshResponse.get("peers"));
                         System.out.println("--- Re-queried tracker, found " + peers.size() + " peers ---");
@@ -225,7 +226,7 @@ public class JtorrentApplication implements org.springframework.boot.CommandLine
 
         // Notify tracker of completion
         try {
-            trackerService.getPeers(trackers, infoHash, 0, "completed");
+            trackerService.getPeers(trackers, infoHash, myPeerId, totalLength, 0, "completed");
             System.out.println("Sent 'completed' event to tracker.");
         } catch (Exception e) {
             System.err.println("Failed to send completed event: " + e.getMessage());
