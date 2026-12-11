@@ -121,7 +121,8 @@ public class PeerService {
                 System.out.println("Received HAVE for piece " + pieceIndex + " from " + peer.ip());
                 return true;
             } else if (id == 0) {
-                System.out.println("Peer " + peer.ip() + " choked us.");
+                System.out.println("Peer " + peer.ip() + " choked us. No useful pieces from this peer.");
+                return false;
             } else {
                 in.skipBytes(length - 1);
             }
