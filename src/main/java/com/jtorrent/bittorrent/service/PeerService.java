@@ -76,42 +76,52 @@ public class PeerService {
             out.flush();
 
             PeerState state = new PeerState(manager.getTotalPieces());
-            int maxLength = Math.max(MAX_MESSAGE_LENGTH, state.bitfield.length + 1);
-
-            // --- WAIT FOR UNCHOKE AND PIECE INFO ---
-            while (state.choked || !state.receivedPieceInfo) {
-                handleControlMessage(readMessage(in, maxLength), state, manager);
+            try {
+                runSession(peer, in, out, state, manager);
+            } finally {
+                // This peer's pieces are no longer available to us.
+                manager.unregisterPeerBitfield(state.bitfield);
             }
-            System.out.println("Ready to start downloading from peer: " + peer);
+        }
+    }
 
-            // --- DOWNLOAD LOOP ---
-            while (true) {
-                if (state.choked) {
-                    System.out.println("Peer " + peer.ip() + " choked us. Closing connection.");
-                    return;
-                }
+    private void runSession(Peer peer, DataInputStream in, DataOutputStream out, PeerState state,
+                            TorrentManager manager) throws IOException {
+        int maxLength = Math.max(MAX_MESSAGE_LENGTH, state.bitfield.length + 1);
 
-                int targetPieceIndex = manager.getOptimalPieceToDownload(state.bitfield);
-                if (targetPieceIndex == -1) {
-                    if (manager.isComplete()) return;
-                    // Block until the peer tells us something new (HAVE/BITFIELD/CHOKE).
-                    // A read timeout surfaces as an IOException and closes the connection.
-                    handleControlMessage(readMessage(in, maxLength), state, manager);
-                    continue;
-                }
+        // --- WAIT FOR UNCHOKE AND PIECE INFO ---
+        while (state.choked || !state.receivedPieceInfo) {
+            handleControlMessage(readMessage(in, maxLength), state, manager);
+        }
+        System.out.println("Ready to start downloading from peer: " + peer);
 
-                try {
-                    byte[] data = downloadPiece(targetPieceIndex, out, in, state, manager, maxLength);
-                    verifyHash(targetPieceIndex, data, manager);
-                    manager.writePiece(targetPieceIndex, data);
-                    manager.markPieceComplete(targetPieceIndex);
-                } catch (Exception e) {
-                    // Any failure leaves unknown in-flight blocks on the wire, so we cannot safely
-                    // reuse this stream: release the piece and drop the connection.
-                    manager.markPieceFailed(targetPieceIndex);
-                    System.out.println("Piece " + targetPieceIndex + " failed from " + peer + ": " + e.getMessage());
-                    return;
-                }
+        // --- DOWNLOAD LOOP ---
+        while (true) {
+            if (state.choked) {
+                System.out.println("Peer " + peer.ip() + " choked us. Closing connection.");
+                return;
+            }
+
+            int targetPieceIndex = manager.getOptimalPieceToDownload(state.bitfield);
+            if (targetPieceIndex == -1) {
+                if (manager.isComplete()) return;
+                // Block until the peer tells us something new (HAVE/BITFIELD/CHOKE).
+                // A read timeout surfaces as an IOException and closes the connection.
+                handleControlMessage(readMessage(in, maxLength), state, manager);
+                continue;
+            }
+
+            try {
+                byte[] data = downloadPiece(targetPieceIndex, out, in, state, manager, maxLength);
+                verifyHash(targetPieceIndex, data, manager);
+                manager.writePiece(targetPieceIndex, data);
+                manager.markPieceComplete(targetPieceIndex);
+            } catch (Exception e) {
+                // Any failure leaves unknown in-flight blocks on the wire, so we cannot safely
+                // reuse this stream: release the piece and drop the connection.
+                manager.markPieceFailed(targetPieceIndex);
+                System.out.println("Piece " + targetPieceIndex + " failed from " + peer + ": " + e.getMessage());
+                return;
             }
         }
     }
@@ -179,8 +189,14 @@ public class PeerService {
                     throw new ProtocolException("BITFIELD length " + msg.payload().length
                             + " != expected " + state.bitfield.length);
                 }
-                System.arraycopy(msg.payload(), 0, state.bitfield, 0, state.bitfield.length);
-                manager.registerPeerBitfield(state.bitfield);
+                // Count only bits we have not already counted for this peer (e.g. from earlier HAVEs),
+                // so availability is never double-counted.
+                byte[] newBits = new byte[state.bitfield.length];
+                for (int i = 0; i < newBits.length; i++) {
+                    newBits[i] = (byte) (msg.payload()[i] & ~state.bitfield[i]);
+                    state.bitfield[i] |= msg.payload()[i];
+                }
+                manager.registerPeerBitfield(newBits);
                 state.receivedPieceInfo = true;
             }
             default -> { /* keep-alive, interested, request, cancel, extensions: ignored */ }

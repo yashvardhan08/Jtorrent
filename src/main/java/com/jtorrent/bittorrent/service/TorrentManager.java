@@ -106,6 +106,24 @@ public class TorrentManager {
     }
 
     /**
+     * Called when a peer disconnects: removes that peer's pieces from the availability counts so
+     * rarest-first keeps reflecting the peers we can actually download from.
+     */
+    public synchronized void unregisterPeerBitfield(byte[] bitfield) {
+        for (int i = 0; i < totalPieces; i++) {
+            int byteIndex = i / 8;
+            int bitIndex = 7 - (i % 8);
+            if (byteIndex < bitfield.length && ((bitfield[byteIndex] >> bitIndex) & 1) == 1 && rarityMap[i] > 0) {
+                rarityMap[i]--;
+            }
+        }
+    }
+
+    public synchronized int getAvailability(int pieceIndex) {
+        return rarityMap[pieceIndex];
+    }
+
+    /**
      * Called when a peer Unchokes us. We find the rarest piece THEY have,
      * that WE don't have, and that isn't already being downloaded.
      */
