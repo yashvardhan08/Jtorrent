@@ -176,6 +176,7 @@ public class JtorrentApplication implements CommandLineRunner {
         } finally {
             executor.shutdownNow();
             executor.awaitTermination(10, TimeUnit.SECONDS);
+            fileManager.close();
         }
 
         System.out.println("Download complete: " + fileName);

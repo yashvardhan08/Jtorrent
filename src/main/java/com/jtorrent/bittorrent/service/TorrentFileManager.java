@@ -1,24 +1,51 @@
 package com.jtorrent.bittorrent.service;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-public class TorrentFileManager {
+/**
+ * Maps the torrent's global byte space onto one or more files and writes verified pieces.
+ * <p>
+ * Writes use positional {@link FileChannel#write(ByteBuffer, long)} on channels that stay open for
+ * the whole download, so concurrent writes of different pieces need no global lock.
+ */
+public class TorrentFileManager implements AutoCloseable {
 
     public static class FileMapping {
         public final File file;
         public final long startOffset;
         public final long length;
+        private FileChannel channel;
 
         public FileMapping(File file, long startOffset, long length) {
             this.file = file;
             this.startOffset = startOffset;
             this.length = length;
+        }
+
+        /** Opens the channel on first use and keeps it open (avoids open/close per piece). */
+        synchronized FileChannel channel() throws IOException {
+            // Reopen if a thread interrupt closed it (FileChannel is interruptible).
+            if (channel == null || !channel.isOpen()) {
+                channel = FileChannel.open(file.toPath(), StandardOpenOption.WRITE, StandardOpenOption.READ);
+            }
+            return channel;
+        }
+
+        synchronized void close() throws IOException {
+            if (channel != null) {
+                channel.close();
+                channel = null;
+            }
         }
     }
 
@@ -98,7 +125,8 @@ public class TorrentFileManager {
         return normalized;
     }
 
-    public synchronized void writePiece(int pieceIndex, byte[] pieceData) throws Exception {
+    /** Thread-safe: fileMappings is immutable after initialization and FileChannel positional writes are concurrent-safe. */
+    public void writePiece(int pieceIndex, byte[] pieceData) throws IOException {
         long globalWriteOffset = (long) pieceIndex * this.pieceLength;
         int bytesLeftToWrite = pieceData.length;
         int bufferOffset = 0;
@@ -111,9 +139,11 @@ public class TorrentFileManager {
                 long maxBytesForThisFile = mapping.length - fileLocalOffset;
                 int bytesToWriteNow = (int) Math.min(bytesLeftToWrite, maxBytesForThisFile);
 
-                try (RandomAccessFile raf = new RandomAccessFile(mapping.file, "rw")) {
-                    raf.seek(fileLocalOffset);
-                    raf.write(pieceData, bufferOffset, bytesToWriteNow);
+                FileChannel channel = mapping.channel();
+                ByteBuffer slice = ByteBuffer.wrap(pieceData, bufferOffset, bytesToWriteNow);
+                long position = fileLocalOffset;
+                while (slice.hasRemaining()) {
+                    position += channel.write(slice, position);
                 }
 
                 globalWriteOffset += bytesToWriteNow;
@@ -127,5 +157,22 @@ public class TorrentFileManager {
 
     public long getTotalSize() {
         return totalSize;
+    }
+
+    List<FileMapping> getFileMappings() {
+        return List.copyOf(fileMappings);
+    }
+
+    @Override
+    public void close() throws IOException {
+        IOException first = null;
+        for (FileMapping mapping : fileMappings) {
+            try {
+                mapping.close();
+            } catch (IOException e) {
+                if (first == null) first = e;
+            }
+        }
+        if (first != null) throw first;
     }
 }

@@ -139,7 +139,11 @@ public class TorrentManager {
         return targetPiece;
     }
 
-    public synchronized void writePiece(int pieceIndex, byte[] data) throws Exception {
+    /**
+     * Not synchronized on purpose: disk I/O must not block piece selection for every other peer
+     * thread. TorrentFileManager is safe for concurrent writes of different pieces.
+     */
+    public void writePiece(int pieceIndex, byte[] data) throws Exception {
         fileManager.writePiece(pieceIndex, data);
     }
 
