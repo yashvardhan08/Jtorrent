@@ -122,6 +122,15 @@ public class JtorrentApplication implements CommandLineRunner {
         log.info("Total Length: {} bytes, {} pieces", totalLength, totalPieces);
         log.info("Downloading to: {}", Path.of(outputDir).toAbsolutePath().normalize());
 
+        torrentManager.verifyExistingPieces();
+        long initialCompletedBytes = torrentManager.getCompletedBytes();
+        if (torrentManager.isComplete()) {
+            log.info("All {} pieces already verified on disk for '{}'; download is already complete.",
+                    totalPieces, fileName);
+            fileManager.close();
+            return;
+        }
+
         // One peer ID for the whole session: trackers and peers must see the same identity.
         String myPeerId = PeerIdGenerator.generate();
         Set<Peer> knownPeers = new LinkedHashSet<>();
@@ -130,9 +139,10 @@ public class JtorrentApplication implements CommandLineRunner {
 
         // --- INITIAL ANNOUNCE ---
         long trackerInterval = DEFAULT_TRACKER_INTERVAL_MS;
+        long initialLeft = totalLength - initialCompletedBytes;
         try {
             Map<String, Object> response = trackerService.getPeers(trackers, infoHash, myPeerId,
-                    0, totalLength, "started");
+                    0, initialLeft, "started");
             trackerInterval = mergeTrackerResponse(response, knownPeers, trackerInterval);
             log.info("Found {} peers from initial tracker announce", knownPeers.size());
         } catch (Exception e) {
@@ -146,8 +156,10 @@ public class JtorrentApplication implements CommandLineRunner {
         Thread shutdownHook = new Thread(() -> {
             if (!finished.get()) {
                 long done = torrentManager.getCompletedBytes();
+                long sessionDownloaded = Math.max(0, done - initialCompletedBytes);
                 try {
-                    trackerService.getPeers(trackers, infoHash, myPeerId, done, totalLength - done, "stopped");
+                    trackerService.getPeers(trackers, infoHash, myPeerId,
+                            sessionDownloaded, totalLength - done, "stopped");
                     log.info("Sent 'stopped' event to tracker.");
                 } catch (Exception e) {
                     log.debug("Failed to send 'stopped' event on shutdown: {}", e.getMessage());
@@ -199,9 +211,10 @@ public class JtorrentApplication implements CommandLineRunner {
 
                 if (now - lastTrackerQuery > trackerInterval) {
                     lastTrackerQuery = now;
+                    long sessionDownloaded = Math.max(0, completedBytes - initialCompletedBytes);
                     try {
                         Map<String, Object> response = trackerService.getPeers(trackers, infoHash, myPeerId,
-                                completedBytes, left, null);
+                                sessionDownloaded, left, null);
                         int before = knownPeers.size();
                         trackerInterval = mergeTrackerResponse(response, knownPeers, trackerInterval);
                         log.info("Re-queried tracker: {} new peers ({} known)",
@@ -228,8 +241,9 @@ public class JtorrentApplication implements CommandLineRunner {
 
         log.info("Download complete: {}", fileName);
 
+        long totalSessionDownloaded = Math.max(0, totalLength - initialCompletedBytes);
         try {
-            trackerService.getPeers(trackers, infoHash, myPeerId, totalLength, 0, "completed");
+            trackerService.getPeers(trackers, infoHash, myPeerId, totalSessionDownloaded, 0, "completed");
             log.info("Sent 'completed' event to tracker.");
         } catch (Exception e) {
             log.warn("Failed to send completed event: {}", e.getMessage());

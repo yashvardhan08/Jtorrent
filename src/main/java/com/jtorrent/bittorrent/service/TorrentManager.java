@@ -3,6 +3,7 @@ package com.jtorrent.bittorrent.service;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
@@ -230,6 +231,47 @@ public class TorrentManager {
      */
     public void writePiece(int pieceIndex, byte[] data) throws Exception {
         fileManager.writePiece(pieceIndex, data);
+    }
+
+    /**
+     * Scans any pre-existing files on disk at startup, SHA-1 verifying each candidate piece so an
+     * interrupted download resumes where it left off without re-downloading verified pieces.
+     *
+     * @return number of valid pieces recovered from disk
+     */
+    public int verifyExistingPieces() throws Exception {
+        if (fileManager == null || !fileManager.hasExistingFiles() || totalPieces == 0) {
+            return 0;
+        }
+
+        MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+        int recovered = 0;
+
+        for (int i = 0; i < totalPieces; i++) {
+            int pieceSize = getPieceSize(i);
+            if (!fileManager.hasExistingDataInRange(i, pieceSize)) {
+                continue;
+            }
+            byte[] onDisk = fileManager.readPiece(i, pieceSize);
+            sha1.reset();
+            if (Arrays.equals(sha1.digest(onDisk), getExpectedHash(i))) {
+                synchronized (this) {
+                    if (!completedPieces[i]) {
+                        completedPieces[i] = true;
+                        inProgressPieces[i] = false;
+                        completedCount++;
+                        completedBytes += pieceSize;
+                        recovered++;
+                    }
+                }
+            }
+        }
+
+        if (recovered > 0) {
+            log.info("Recovered {} / {} verified pieces from disk ({} bytes)",
+                    recovered, totalPieces, getCompletedBytes());
+        }
+        return recovered;
     }
 
     public synchronized boolean isComplete() {

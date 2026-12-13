@@ -3,6 +3,7 @@ package com.jtorrent.bittorrent.service;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -29,12 +30,18 @@ public class TorrentFileManager implements AutoCloseable {
         public final File file;
         public final long startOffset;
         public final long length;
+        public final boolean existedBeforeInit;
         private FileChannel channel;
 
         public FileMapping(File file, long startOffset, long length) {
+            this(file, startOffset, length, file.exists() && file.length() > 0);
+        }
+
+        public FileMapping(File file, long startOffset, long length, boolean existedBeforeInit) {
             this.file = file;
             this.startOffset = startOffset;
             this.length = length;
+            this.existedBeforeInit = existedBeforeInit;
         }
 
         /** Opens the channel on first use and keeps it open (avoids open/close per piece). */
@@ -57,6 +64,7 @@ public class TorrentFileManager implements AutoCloseable {
     private final List<FileMapping> fileMappings = new ArrayList<>();
     private long totalSize = 0;
     private long pieceLength;
+    private boolean existedBeforeInit = false;
 
     public TorrentFileManager() {}
 
@@ -82,13 +90,15 @@ public class TorrentFileManager implements AutoCloseable {
                     segments.add(new String((byte[]) pathElem, StandardCharsets.UTF_8));
                 }
                 File currentFile = resolveSafely(downloadDir, baseFolder.toPath(), segments).toFile();
+                boolean existed = currentFile.exists() && currentFile.length() > 0;
+                this.existedBeforeInit |= existed;
 
                 currentFile.getParentFile().mkdirs();
                 try (RandomAccessFile raf = new RandomAccessFile(currentFile, "rw")) {
                     raf.setLength(length);
                 }
 
-                fileMappings.add(new FileMapping(currentFile, currentOffset, length));
+                fileMappings.add(new FileMapping(currentFile, currentOffset, length, existed));
                 currentOffset += length;
             }
             this.totalSize = currentOffset;
@@ -96,11 +106,13 @@ public class TorrentFileManager implements AutoCloseable {
         } else {
             long length = (long) infoDict.get("length");
             File singleFile = resolveSafely(downloadDir, downloadDir, List.of(baseName)).toFile();
+            boolean existed = singleFile.exists() && singleFile.length() > 0;
+            this.existedBeforeInit = existed;
             singleFile.getParentFile().mkdirs();
             try (RandomAccessFile raf = new RandomAccessFile(singleFile, "rw")) {
                 raf.setLength(length);
             }
-            fileMappings.add(new FileMapping(singleFile, 0, length));
+            fileMappings.add(new FileMapping(singleFile, 0, length, existed));
             this.totalSize = length;
             log.info("Initialized single-file torrent: {} ({} bytes)", singleFile.getName(), totalSize);
         }
@@ -158,6 +170,64 @@ public class TorrentFileManager implements AutoCloseable {
                 if (bytesLeftToWrite == 0) break;
             }
         }
+    }
+
+    /** Returns true if at least one target file already existed with non-zero bytes prior to pre-allocation. */
+    public boolean hasExistingFiles() {
+        return existedBeforeInit;
+    }
+
+    /** Returns true if any file overlapping the given piece already had bytes on disk before initialization. */
+    public boolean hasExistingDataInRange(int pieceIndex, int pieceSize) {
+        long start = (long) pieceIndex * this.pieceLength;
+        long end = start + pieceSize;
+        for (FileMapping mapping : fileMappings) {
+            if (start < (mapping.startOffset + mapping.length) && end > mapping.startOffset) {
+                if (mapping.existedBeforeInit) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Reads {@code pieceSize} bytes for {@code pieceIndex} across one or more mapped files using
+     * thread-safe positional {@link FileChannel#read(ByteBuffer, long)} calls.
+     */
+    public byte[] readPiece(int pieceIndex, int pieceSize) throws IOException {
+        byte[] pieceData = new byte[pieceSize];
+        long globalReadOffset = (long) pieceIndex * this.pieceLength;
+        int bytesLeftToRead = pieceSize;
+        int bufferOffset = 0;
+
+        for (FileMapping mapping : fileMappings) {
+            if (globalReadOffset < (mapping.startOffset + mapping.length) &&
+                    (globalReadOffset + bytesLeftToRead) > mapping.startOffset) {
+
+                long fileLocalOffset = Math.max(0, globalReadOffset - mapping.startOffset);
+                long maxBytesForThisFile = mapping.length - fileLocalOffset;
+                int bytesToReadNow = (int) Math.min(bytesLeftToRead, maxBytesForThisFile);
+
+                FileChannel channel = mapping.channel();
+                ByteBuffer slice = ByteBuffer.wrap(pieceData, bufferOffset, bytesToReadNow);
+                long position = fileLocalOffset;
+                while (slice.hasRemaining()) {
+                    int read = channel.read(slice, position);
+                    if (read < 0) {
+                        throw new EOFException("Unexpected EOF reading piece " + pieceIndex + " from " + mapping.file);
+                    }
+                    position += read;
+                }
+
+                globalReadOffset += bytesToReadNow;
+                bufferOffset += bytesToReadNow;
+                bytesLeftToRead -= bytesToReadNow;
+
+                if (bytesLeftToRead == 0) break;
+            }
+        }
+        return pieceData;
     }
 
     public long getTotalSize() {
