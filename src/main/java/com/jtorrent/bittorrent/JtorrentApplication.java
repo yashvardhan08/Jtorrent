@@ -5,6 +5,7 @@ import com.jtorrent.bittorrent.service.PeerService;
 import com.jtorrent.bittorrent.service.TorrentFileManager;
 import com.jtorrent.bittorrent.service.TorrentManager;
 import com.jtorrent.bittorrent.service.TrackerService;
+import com.jtorrent.bittorrent.utils.DownloadTelemetry;
 import com.jtorrent.bittorrent.utils.PeerIdGenerator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,8 +38,8 @@ public class JtorrentApplication implements CommandLineRunner {
     static final long PEER_COOLDOWN_MS = 60_000;
     static final long DEFAULT_TRACKER_INTERVAL_MS = 60_000;
     static final long MAX_TRACKER_INTERVAL_MS = 120_000;
-    static final long PROGRESS_LOG_INTERVAL_MS = 30_000;
-    static final long LOOP_SLEEP_MS = 5_000;
+    static final long PROGRESS_LOG_INTERVAL_MS = 5_000;
+    static final long LOOP_SLEEP_MS = 1_000;
 
     @Autowired
     private TrackerService trackerService;
@@ -148,8 +149,10 @@ public class JtorrentApplication implements CommandLineRunner {
         } catch (Exception e) {
             log.warn("Initial tracker announce failed: {}. Will retry in the main loop.", e.getMessage());
         }
-        long lastTrackerQuery = System.currentTimeMillis();
+        long startTimeMs = System.currentTimeMillis();
+        long lastTrackerQuery = startTimeMs;
         long lastProgressLog = 0;
+        DownloadTelemetry telemetry = new DownloadTelemetry(totalLength, initialCompletedBytes, startTimeMs);
 
         // Notify tracker with 'stopped' if the JVM terminates mid-download (e.g. Ctrl+C).
         AtomicBoolean finished = new AtomicBoolean(false);
@@ -182,12 +185,12 @@ public class JtorrentApplication implements CommandLineRunner {
                 long completedBytes = torrentManager.getCompletedBytes();
                 long left = totalLength - completedBytes;
                 long now = System.currentTimeMillis();
+                telemetry.sample(completedBytes, now);
 
-                if (now - lastProgressLog > PROGRESS_LOG_INTERVAL_MS) {
+                if (now - lastProgressLog >= PROGRESS_LOG_INTERVAL_MS) {
                     lastProgressLog = now;
-                    int pct = totalLength == 0 ? 100 : (int) (completedBytes * 100 / totalLength);
-                    log.info("Progress: {} / {} bytes ({}%), {} active peers",
-                            completedBytes, totalLength, pct, connectedPeers.size());
+                    log.info("{}", telemetry.formatProgressLine(
+                            completedBytes, torrentManager.getCompletedPiecesCount(), totalPieces, connectedPeers.size()));
                 }
 
                 for (Peer currentPeer : knownPeers) {
@@ -239,7 +242,9 @@ public class JtorrentApplication implements CommandLineRunner {
             // Shutdown already in progress
         }
 
-        log.info("Download complete: {}", fileName);
+        long endTimeMs = System.currentTimeMillis();
+        telemetry.sample(totalLength, endTimeMs);
+        log.info("Download complete: {} — {}", fileName, telemetry.formatCompletionSummary(totalLength, endTimeMs));
 
         long totalSessionDownloaded = Math.max(0, totalLength - initialCompletedBytes);
         try {
