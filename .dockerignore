@@ -1,0 +1,11 @@
+.git
+.github
+.idea
+.mvn
+.vscode
+target
+downloads
+Tears of Steel
+*.torrent
+*.md
+*.tex
