@@ -1,8 +1,12 @@
-# Jtorrent — System Design Document
+# Jtorrent — BitTorrent Engine in Java 21
+
+[![CI](https://github.com/yashvardhan08/Jtorrent/actions/workflows/ci.yml/badge.svg)](https://github.com/yashvardhan08/Jtorrent/actions/workflows/ci.yml)
+![Java 21](https://img.shields.io/badge/Java-21%20(Virtual%20Threads)-ED8B00)
+![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.0.5-6DB33F)
 
 ## 1. Overview
 
-Jtorrent is a **BitTorrent client** written in Java 21, built on Spring Boot 4.0. It downloads files from the BitTorrent network using native UDP tracker protocol (BEP-0015), HTTP trackers, and the standard peer wire protocol.
+Jtorrent is a **protocol-level BitTorrent download engine** written from scratch in Java 21 without third-party BitTorrent libraries. It speaks native UDP tracker protocol (BEP-0015 with exponential backoff), HTTP/HTTPS trackers, IPv4/IPv6 compact peer discovery (BEP-0023 / BEP-0007), and the BitTorrent peer wire protocol (BEP-0003) over Java 21 virtual threads and lock-free positional `FileChannel` disk I/O, with automatic crash-safe SHA-1 piece recovery on startup.
 
 **Stack:** Java 21, Spring Boot 4.0 (DI only — no web layer), Maven
 
@@ -21,7 +25,7 @@ Jtorrent is a **BitTorrent client** written in Java 21, built on Spring Boot 4.0
 │  │  .torrent file   │  │  UDP (BEP-0015)  │  │  Virtual Threads (max 50)  │  │
 │  │  → Map<String,   │  │  HTTP(S)         │  │  Peer cooldown (60s)      │  │
 │  │    Object>        │  │  announce-list   │  │  Tracker re-query loop    │  │
-│  │  infoBytes[]      │  │  fallback        │  │  Progress logging (30s)  │  │
+│  │  infoBytes[]      │  │  fallback        │  │  Live EMA MB/s + ETA (5s)  │  │
 │  └────────┬─────────┘  └────────┬─────────┘  └─────────────┬──────────────┘  │
 └───────────┼─────────────────────┼──────────────────────────┼─────────────────┘
             │ infoHash, left      │ peerId, infoHash         │
@@ -112,10 +116,11 @@ Jtorrent is a **BitTorrent client** written in Java 21, built on Spring Boot 4.0
 - **Role:** Orchestrator, entry point
 - Creates `TorrentFileManager`, `TorrentManager`, parses `.torrent` file
 - Runs the main download loop:
+  - Verifies pre-existing files on startup (`verifyExistingPieces()`) to **resume interrupted downloads**
   - Submits peer connections to **Java 21 virtual threads** (bounded at **50 active peers**)
   - Maintains **peer cooldown** (60s between reconnect attempts to same peer)
   - **Re-queries tracker** periodically (respects tracker's `interval`)
-  - Logs **progress every 30 seconds** via SLF4J
+  - Logs **live EMA download speed (`MB/s`), ASCII progress bar, and ETA every 5 seconds** via SLF4J
   - Sends `completed` event to tracker when done (or `stopped` via JVM shutdown hook on `SIGINT`)
 
 ### TrackerService
@@ -325,11 +330,14 @@ src/main/java/com/jtorrent/bittorrent/
 │   ├── TorrentManager.java      Piece state, rarest-first selection
 │   └── TorrentFileManager.java  Disk I/O, single/multi-file, boundary slicing
 └── utils/
-    └── PeerIdGenerator.java     Generates 20-byte peer ID (-JT0001-XXXXXXXXX)
+    ├── DownloadTelemetry.java   EMA throughput, ASCII progress bar, ETA formatter
+    └── PeerIdGenerator.java     Generates 20-byte peer ID (-JT0001-XXXXXXXXXXXX)
 
 src/main/resources/
-└── application.properties       Spring app name
+└── application.properties       Spring app name & SLF4J log level
 
+.github/workflows/ci.yml         GitHub Actions Java 21 build & test pipeline
+Dockerfile                       Multi-stage non-root Alpine JRE 21 container
 pom.xml                          Spring Boot 4.0.5, Java 21
 ```
 
@@ -346,6 +354,19 @@ java -jar target/bittorrent-0.0.1-SNAPSHOT.jar /path/to/file.torrent [output_dir
 
 # Or via Maven
 ./mvnw spring-boot:run -Dspring-boot.run.arguments="/path/to/file.torrent"
+
+# Or via Docker (multi-stage non-root image)
+docker build -t jtorrent .
+docker run --rm \
+  -v "$(pwd)/downloads:/downloads" \
+  -v "/path/to/file.torrent:/torrents/input.torrent:ro" \
+  jtorrent /torrents/input.torrent /downloads
+```
+
+Sample CLI telemetry output:
+```text
+INFO c.j.bittorrent.JtorrentApplication : [######--------------]  30.0% | 163.5 MB / 544.9 MB (654/2180 pcs) | 12.4 MB/s | ETA 31s | 29 peers
+INFO c.j.bittorrent.JtorrentApplication : Download complete: Tears of Steel — Transferred 544.9 MB in 44s (avg 12.4 MB/s)
 ```
 
 ---
@@ -373,10 +394,9 @@ java -jar target/bittorrent-0.0.1-SNAPSHOT.jar /path/to/file.torrent [output_dir
 |------|---------|---------|
 | **DHT** | None | BEP-0005 for trackerless peer discovery |
 | **PEX** | None | BEP-0011 for peer exchange between peers |
-| **Endgame mode** | None — last few pieces can wait on a slow peer | Request remaining blocks from multiple peers, cancel duplicates |
+| **Endgame mode** | None — last few pieces rely on 45s lease expiry | Request remaining blocks from multiple peers, send `CANCEL` (msg ID 8) |
 | **Tit-for-tat unchoking** | None — download-only client | BEP-0003 choke/unchoke algorithm |
-| **Resume support** | None — restarts from zero | Save/load piece completion bitfield |
-| **Upload** | None — only downloads | Serve `REQUEST` messages, send `HAVE`, unchoke peers |
+| **Upload / Seeding** | None — only downloads | Serve `REQUEST` messages via `TorrentFileManager.readPiece()`, send `HAVE` |
 
 ---
 
