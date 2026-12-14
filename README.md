@@ -8,6 +8,8 @@
 
 Jtorrent is a **protocol-level BitTorrent download engine** written from scratch in Java 21 without third-party BitTorrent libraries. It speaks native UDP tracker protocol (BEP-0015 with exponential backoff), HTTP/HTTPS trackers, IPv4/IPv6 compact peer discovery (BEP-0023 / BEP-0007), and the BitTorrent peer wire protocol (BEP-0003) over Java 21 virtual threads and lock-free positional `FileChannel` disk I/O, with automatic crash-safe SHA-1 piece recovery on startup.
 
+![Jtorrent Live Download & Crash-Safe Resume](docs/demo.gif)
+
 **Stack:** Java 21, Spring Boot 4.0 (DI only — no web layer), Maven
 
 ---
