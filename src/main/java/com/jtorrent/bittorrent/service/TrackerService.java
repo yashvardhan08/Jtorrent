@@ -33,8 +33,9 @@ public class TrackerService {
 
     static final int LISTEN_PORT = 6881;
     static final int NUM_WANT = 50;
-    static final int DEFAULT_UDP_BASE_TIMEOUT_MS = 3000;
-    static final int DEFAULT_UDP_MAX_RETRIES = 2;
+    /** 1.5s + 3.0s retry = 4.5s max wait on dead trackers in announce-list while surviving transient packet loss. */
+    static final int DEFAULT_UDP_BASE_TIMEOUT_MS = 1500;
+    static final int DEFAULT_UDP_MAX_RETRIES = 1;
     static final int HTTP_CONNECT_TIMEOUT_MS = 5000;
     static final int HTTP_READ_TIMEOUT_MS = 10000;
 
@@ -75,17 +76,29 @@ public class TrackerService {
                                         long downloaded, long left, String event) throws Exception {
         Exception lastException = null;
 
-        for (String url : trackers) {
+        for (int i = 0; i < trackers.size(); i++) {
+            String url = trackers.get(i);
             try {
                 log.debug("Attempting tracker: {}", url);
 
+                Map<String, Object> result;
                 if (url.startsWith("udp://")) {
-                    return getPeersUDP(url, infoHash, peerId, downloaded, left, event);
+                    result = getPeersUDP(url, infoHash, peerId, downloaded, left, event);
                 } else if (url.startsWith("http://") || url.startsWith("https://")) {
-                    return getPeersHTTP(url, infoHash, peerId, downloaded, left, event);
+                    result = getPeersHTTP(url, infoHash, peerId, downloaded, left, event);
                 } else {
                     log.debug("Skipping unsupported tracker protocol: {}", url);
+                    continue;
                 }
+                // Promote working tracker to index 0 when list is mutable so future re-announces skip dead tiers
+                if (i > 0) {
+                    try {
+                        trackers.remove(i);
+                        trackers.add(0, url);
+                    } catch (UnsupportedOperationException ignored) {
+                    }
+                }
+                return result;
             } catch (Exception e) {
                 log.warn("Tracker failed ({}): {}", url, e.getMessage());
                 lastException = e;
